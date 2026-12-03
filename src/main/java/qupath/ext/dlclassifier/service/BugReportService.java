@@ -276,7 +276,7 @@ public class BugReportService {
         if (pattern.length() == 0) {
             return text;
         }
-        return Pattern.compile(pattern.toString(), Pattern.CASE_INSENSITIVE)
+        return Pattern.compile(pattern.toString(), Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE)
                 .matcher(text)
                 .replaceAll("~");
     }

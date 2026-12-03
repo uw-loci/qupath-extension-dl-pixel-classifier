@@ -2675,7 +2675,7 @@ public class SetupDLClassifier implements QuPathExtension, GitHubProject {
         }
 
         Alert alert = new Alert(Alert.AlertType.INFORMATION);
-        alert.setTitle(EXTENSION_NAME);
+        alert.setTitle(EXTENSION_NAME + " - Overlay generation");
         alert.setHeaderText("Overlay Generation");
 
         Label message = new Label("Depending on your hardware and model size, the prediction overlay "
