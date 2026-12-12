@@ -95,6 +95,8 @@ The setup wizard uses [pixi](https://pixi.prefix.dev/) (via Appose) to create an
 
 The setup wizard shows the full path it will build to before anything is downloaded, and marks it **[already built]** when an environment is already there. **Change...** picks a different folder and **Use default** puts it back. Choose another location when your home directory is quota-limited, as it often is on HPC systems and managed desktops, where an environment this size fails with "Quota exceeded". To change it later, use the **Python environment location** preference.
 
+The location is always offered before the first download: if something other than the setup wizard needs the environment first (a script, for example), QuPath asks before setting it up and shows the same **Change...** and **Use default** buttons. With a location of your own, pixi's download cache goes in a `pixi-cache` folder beside the environments instead of in your home folder.
+
 By default the environment is stored at:
 
 | OS | Path |

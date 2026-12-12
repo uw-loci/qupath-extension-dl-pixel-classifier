@@ -1,10 +1,10 @@
 package qupath.ext.dlclassifier.ui;
 
-import java.io.File;
 import java.util.ResourceBundle;
 import javafx.application.Platform;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
+import javafx.scene.Node;
 import javafx.scene.Scene;
 import javafx.scene.control.Button;
 import javafx.scene.control.Label;
@@ -18,7 +18,6 @@ import javafx.scene.layout.Region;
 import javafx.scene.layout.VBox;
 import javafx.scene.text.Font;
 import javafx.scene.text.FontWeight;
-import javafx.stage.DirectoryChooser;
 import javafx.stage.Modality;
 import javafx.stage.Stage;
 import javafx.stage.Window;
@@ -178,47 +177,21 @@ public class SetupEnvironmentDialog {
         Label envLocLabel = new Label(res.getString("setup.envLocation"));
         envLocLabel.setFont(Font.font(null, FontWeight.BOLD, 12));
 
-        // Offered HERE, before anything is downloaded, as QP-CAT does: the
-        // location is far cheaper to choose now than to change later, which
-        // builds a second environment. The preference changes it afterwards.
+        // Offered HERE, before anything is downloaded: the location is far
+        // cheaper to choose now than to change later, which builds a second
+        // environment. The row is shared by every Appose extension.
+        Node locationRow = ApposeEnvLocation.locationRow(
+                stage,
+                DLClassifierPreferences::getEnvBaseDir,
+                DLClassifierPreferences::setEnvBaseDirFromSetupWizard,
+                this::refreshLocationLabel);
+
         envPathLabel = new Label();
         envPathLabel.setWrapText(true);
         envPathLabel.setStyle("-fx-font-family: monospace; -fx-font-size: 11px;");
-        envPathLabel.setPadding(new Insets(0, 0, 0, 8));
 
-        Button changeLocationButton = new Button(res.getString("setup.changeLocation"));
-        TooltipHelper.install(
-                changeLocationButton,
-                "Choose where the environment is built.\n\n"
-                        + "The default, inside your home directory, is right on\n"
-                        + "most machines. On HPC systems and managed desktops the\n"
-                        + "home directory is often quota-limited, and an\n"
-                        + "environment this size fails there with 'Quota exceeded'.\n"
-                        + "Point it at scratch or project storage instead.");
-        changeLocationButton.setOnAction(e -> {
-            DirectoryChooser chooser = new DirectoryChooser();
-            chooser.setTitle(res.getString("setup.chooseLocationTitle"));
-            String current = DLClassifierPreferences.getEnvBaseDir();
-            File start = current != null && !current.isBlank() ? new File(current.strip()) : null;
-            if (start != null && start.isDirectory()) {
-                chooser.setInitialDirectory(start);
-            }
-            File chosen = chooser.showDialog(stage);
-            if (chosen != null) {
-                DLClassifierPreferences.setEnvBaseDirFromSetupWizard(chosen.getAbsolutePath());
-                refreshLocationLabel();
-            }
-        });
-
-        Button defaultLocationButton = new Button(res.getString("setup.defaultLocation"));
-        TooltipHelper.install(defaultLocationButton, "Build under the standard location\nin your home directory.");
-        defaultLocationButton.setOnAction(e -> {
-            DLClassifierPreferences.setEnvBaseDirFromSetupWizard("");
-            refreshLocationLabel();
-        });
-
-        HBox locationButtons = new HBox(8, changeLocationButton, defaultLocationButton);
-        locationButtons.setPadding(new Insets(0, 0, 0, 8));
+        VBox locationBox = new VBox(4, locationRow, envPathLabel);
+        locationBox.setPadding(new Insets(0, 0, 0, 8));
 
         // Compute variant. This is the one choice that cannot be undone cheaply
         // later (a rebuild is another 2-4 GB download), and the one users are
@@ -298,8 +271,7 @@ public class SetupEnvironmentDialog {
                         meteredLabel,
                         variantBox,
                         envLocLabel,
-                        envPathLabel,
-                        locationButtons,
+                        locationBox,
                         buttonBox);
     }
 

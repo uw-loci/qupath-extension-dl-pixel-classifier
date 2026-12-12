@@ -359,6 +359,7 @@ public class ApposeService {
                 if (configuredDir != null) {
                     Files.createDirectories(configuredDir);
                     envBuilder.base(configuredDir.toFile());
+                    envBuilder.env(ApposeEnvLocation.pixiCacheEnv(configuredDir));
                     logger.info("Building the environment at the configured location: {}", configuredDir);
                 }
                 environment = envBuilder.build();
@@ -1339,6 +1340,7 @@ public class ApposeService {
 
         ProcessBuilder pb = new ProcessBuilder(command);
         pb.directory(envBase.toFile());
+        pb.environment().putAll(ApposeEnvLocation.pixiCacheEnv(envBase));
         pb.redirectErrorStream(true);
         Process process = pb.start();
 

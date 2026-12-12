@@ -16,7 +16,7 @@ These appear in **Edit > Preferences > DL Pixel Classifier**.
 
 | Preference | Key | Default | Description |
 |-----------|-----|---------|-------------|
-| Python environment location | `dlclassifier.env.baseDir` | `""` | Folder the Python environment is built under. Blank means the default (`~/.local/share/appose`). Set it when your home folder has a storage quota. Takes effect on the next environment build; use **Utilities > Rebuild DL Environment...** to move an existing environment. |
+| Python environment location | `dlclassifier.env.baseDir` | `""` | Folder the Python environment is built under. Blank means the default (`~/.local/share/appose`). Set it when your home folder has a storage quota. Takes effect on the next environment build; use **Utilities > Rebuild DL Environment...** to move an existing environment. With a folder set, pixi's download cache goes in `pixi-cache` inside it. |
 | Python environment: compute variant | `dlclassifier.env.variant` | `CPU` | Which environment to install: `CPU` (installs anywhere) or `GPU` (CUDA; needs an NVIDIA GPU). Switching builds a separate environment, a download of several GB. |
 | Python environment: GPU device (all Appose extensions) | `appose.gpuDevice` | `auto` | Which NVIDIA card the Python worker uses on a machine with more than one. `auto` picks the card with the most free memory when the first worker starts; a number is the index `nvidia-smi` shows. Shared with the other Appose extensions; restart QuPath to apply it to a running worker. |
 | Training Data Export Directory | `dlclassifier.trainingExportDir` | `""` | Directory for exporting training data patches. Empty = use temp directory. |
