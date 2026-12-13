@@ -1477,7 +1477,8 @@ public class AnnotationExtractor {
      * region extends beyond image bounds, it is clamped and reflection-padded
      * for the missing portion.
      * <p>
-     * When {@code contextPadding == 0}, reads the exact region (no padding).
+     * When {@code contextPadding == 0}, reads the exact region; any part outside
+     * the image is zero.
      *
      * @param tileX      top-left X in full-res coordinates
      * @param tileY      top-left Y in full-res coordinates
@@ -1487,10 +1488,9 @@ public class AnnotationExtractor {
      */
     private BufferedImage readPaddedTile(int tileX, int tileY, int regionSize) throws IOException {
         if (contextPadding <= 0) {
-            // No padding -- read exact region
             RegionRequest request = RegionRequest.createInstance(
                     server.getPath(), downsample, tileX, tileY, regionSize, regionSize, 0, 0);
-            return server.readRegion(request);
+            return RegionReads.readRegionPadded(server, request);
         }
 
         int padFullRes = (int) (contextPadding * downsample);

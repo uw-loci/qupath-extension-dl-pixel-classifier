@@ -239,7 +239,7 @@ public class TileProcessor {
     }
 
     /**
-     * Reads tile data from an image server.
+     * Reads tile data from an image server; any part outside the image is zero.
      *
      * @param spec   tile specification
      * @param server image server
@@ -256,7 +256,7 @@ public class TileProcessor {
         RegionRequest request =
                 RegionRequest.createInstance(server.getPath(), downsample, fullResX, fullResY, fullResW, fullResH);
 
-        return server.readRegion(request);
+        return RegionReads.readRegionPadded(server, request);
     }
 
     /**
