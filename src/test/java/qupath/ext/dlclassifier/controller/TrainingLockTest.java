@@ -112,6 +112,8 @@ class TrainingLockTest {
         holder.release();
 
         assertTrue(Files.exists(lockFile()));
-        assertTrue(new TrainingLock(lockFile()).tryAcquire());
+        TrainingLock next = new TrainingLock(lockFile());
+        assertTrue(next.tryAcquire());
+        next.release();
     }
 }
