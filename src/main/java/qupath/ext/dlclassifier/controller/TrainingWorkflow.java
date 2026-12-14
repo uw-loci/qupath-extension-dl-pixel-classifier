@@ -2,10 +2,6 @@ package qupath.ext.dlclassifier.controller;
 
 import java.awt.image.BufferedImage;
 import java.io.IOException;
-import java.io.RandomAccessFile;
-import java.nio.channels.FileChannel;
-import java.nio.channels.FileLock;
-import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
@@ -138,91 +134,17 @@ public class TrainingWorkflow {
 
     /**
      * Global lockfile preventing concurrent training across QuPath instances.
-     * Uses OS-level {@link FileLock} so the lock is automatically released if
-     * the process crashes.
+     * See {@link TrainingLock}.
      */
     private static final Path TRAINING_LOCK_PATH =
             Path.of(System.getProperty("java.io.tmpdir"), "dl-classifier-training.lock");
 
-    private static RandomAccessFile lockRaf;
-    private static FileChannel lockChannel;
-    private static FileLock trainingLock;
-    private static volatile boolean trainingInProgress = false;
+    private static final TrainingLock TRAINING_LOCK = new TrainingLock(TRAINING_LOCK_PATH);
 
     private QuPathGUI qupath;
 
     public TrainingWorkflow() {
         this.qupath = QuPathGUI.getInstance();
-    }
-
-    /**
-     * Attempts to acquire the global training lock.  Returns true if acquired,
-     * false if another instance already holds it.
-     */
-    private static synchronized boolean acquireTrainingLock() {
-        if (trainingInProgress) {
-            // Same JVM is already training
-            return false;
-        }
-        if (trainingLock != null) {
-            // This JVM already holds the file lock (shouldn't happen, but be safe)
-            return true;
-        }
-        try {
-            lockRaf = new RandomAccessFile(TRAINING_LOCK_PATH.toFile(), "rw");
-            lockChannel = lockRaf.getChannel();
-            trainingLock = lockChannel.tryLock();
-            if (trainingLock == null) {
-                // Another process holds the lock
-                closeLockResources();
-                return false;
-            }
-            trainingInProgress = true;
-            return true;
-        } catch (OverlappingFileLockException e) {
-            // This JVM already has a lock on this channel
-            closeLockResources();
-            return false;
-        } catch (IOException e) {
-            logger.warn("Could not acquire training lock: {}", e.getMessage());
-            closeLockResources();
-            // Allow training to proceed if lock file is inaccessible
-            trainingInProgress = true;
-            return true;
-        }
-    }
-
-    /**
-     * Releases the global training lock.
-     */
-    private static synchronized void releaseTrainingLock() {
-        trainingInProgress = false;
-        try {
-            if (trainingLock != null) {
-                trainingLock.release();
-                trainingLock = null;
-            }
-        } catch (IOException e) {
-            logger.debug("Error releasing training lock", e);
-        }
-        closeLockResources();
-        try {
-            Files.deleteIfExists(TRAINING_LOCK_PATH);
-        } catch (IOException ignored) {
-        }
-    }
-
-    private static void closeLockResources() {
-        try {
-            if (lockChannel != null) lockChannel.close();
-        } catch (IOException ignored) {
-        }
-        try {
-            if (lockRaf != null) lockRaf.close();
-        } catch (IOException ignored) {
-        }
-        lockChannel = null;
-        lockRaf = null;
     }
 
     /**
@@ -741,16 +663,53 @@ public class TrainingWorkflow {
         PythonConsoleWindow.startFileLogging();
 
         // Prevent concurrent training across QuPath instances
-        if (!acquireTrainingLock()) {
-            UserErrors.show(
-                    logger,
-                    "Training In Progress",
-                    "Another QuPath instance is already training a DL classifier.\n\n"
-                            + "Only one training session can run at a time.\n"
-                            + "Wait for the other training to finish, or close the other "
-                            + "QuPath instance before starting a new training run.");
+        if (!TRAINING_LOCK.tryAcquire()) {
+            showTrainingLockTaken();
             return;
         }
+        TRAINING_LOCK.launchOrRelease(() -> confirmAndLaunchTraining(
+                classifierName,
+                description,
+                handler,
+                trainingConfig,
+                channelConfig,
+                classNames,
+                selectedImages,
+                classColors,
+                handlerParameters,
+                trainOnlyImages,
+                valOnlyImages));
+    }
+
+    /** Logs and shows the message for a training run refused because the training lock is taken. */
+    private static void showTrainingLockTaken() {
+        UserErrors.show(
+                logger,
+                "Training In Progress",
+                "A DL classifier is already being trained, in this QuPath or in another one.\n\n"
+                        + "Only one training session can run at a time.\n"
+                        + "Wait for the other training to finish, or close the other "
+                        + "QuPath instance before starting a new training run.");
+    }
+
+    /**
+     * Asks the pre-launch questions, opens the progress window and starts the training run. The
+     * caller holds the training lock; the started run releases it.
+     *
+     * @return true if the run was started; false if the user declined
+     */
+    private boolean confirmAndLaunchTraining(
+            String classifierName,
+            String description,
+            ClassifierHandler handler,
+            TrainingConfig trainingConfig,
+            ChannelConfiguration channelConfig,
+            List<String> classNames,
+            List<ProjectImageEntry<BufferedImage>> selectedImages,
+            Map<String, Integer> classColors,
+            Map<String, Object> handlerParameters,
+            Set<String> trainOnlyImages,
+            Set<String> valOnlyImages) {
 
         // Warn user if training will run on CPU (very slow)
         try {
@@ -777,7 +736,7 @@ public class TrainingWorkflow {
                 }
                 boolean proceed = Dialogs.showConfirmDialog("CPU Training Warning", message);
                 if (!proceed) {
-                    return;
+                    return false;
                 }
             }
         } catch (Exception e) {
@@ -828,9 +787,8 @@ public class TrainingWorkflow {
                                         + "still reported, but best-epoch selection will follow a noisy signal).",
                                 focus));
                 if (!proceed) {
-                    releaseTrainingLock();
                     logger.info("Training canceled by user: focus class '{}' is limited-data", focus);
-                    return;
+                    return false;
                 }
                 logger.warn(
                         "Training proceeding with focus class '{}' on limited data -- "
@@ -1052,6 +1010,17 @@ public class TrainingWorkflow {
                     valOnlyImages));
         });
 
+        // Clean up training data when the progress dialog is closed
+        progress.getStage().setOnHidden(e -> {
+            Path dataPath = trainingDataPathHolder[0];
+            if (dataPath != null) {
+                removeActiveMarker(dataPath);
+                cleanupTempDir(dataPath);
+                trainingDataPathHolder[0] = null;
+                logger.info("Cleaned up training data on dialog close");
+            }
+        });
+
         // Suspend overlay during training to prevent Appose "thread death" races
         // from concurrent tile requests and to free GPU memory for training.
         OverlayService overlayService = OverlayService.getInstance();
@@ -1168,21 +1137,12 @@ public class TrainingWorkflow {
                 }
             } finally {
                 overlayService.resumeAfterTraining();
-                releaseTrainingLock();
+                TRAINING_LOCK.release();
                 PythonConsoleWindow.flushLogFile();
             }
         });
 
-        // Clean up training data when the progress dialog is closed
-        progress.getStage().setOnHidden(e -> {
-            Path dataPath = trainingDataPathHolder[0];
-            if (dataPath != null) {
-                removeActiveMarker(dataPath);
-                cleanupTempDir(dataPath);
-                trainingDataPathHolder[0] = null;
-                logger.info("Cleaned up training data on dialog close");
-            }
-        });
+        return true;
     }
 
     /**
@@ -2264,6 +2224,50 @@ public class TrainingWorkflow {
             String[] modelPathHolder,
             Set<String> trainOnlyImages,
             Set<String> valOnlyImages) {
+        boolean ran = TRAINING_LOCK.runHolding(() -> resumeHoldingLock(
+                jobId,
+                classifierName,
+                description,
+                handler,
+                trainingConfig,
+                channelConfig,
+                classNames,
+                selectedImages,
+                progress,
+                currentJobId,
+                classifierId,
+                modelOutputDir,
+                trainingDataPathHolder,
+                modelPathHolder,
+                trainOnlyImages,
+                valOnlyImages));
+        if (!ran) {
+            progress.log("Not resumed: another DL classifier training is running.");
+            showTrainingLockTaken();
+        }
+    }
+
+    /**
+     * Runs the resume flow of {@link #handleResume}. The caller holds the training lock and
+     * releases it when this returns.
+     */
+    private void resumeHoldingLock(
+            String jobId,
+            String classifierName,
+            String description,
+            ClassifierHandler handler,
+            TrainingConfig trainingConfig,
+            ChannelConfiguration channelConfig,
+            List<String> classNames,
+            List<ProjectImageEntry<BufferedImage>> selectedImages,
+            ProgressMonitorController progress,
+            String[] currentJobId,
+            String classifierId,
+            Path modelOutputDir,
+            Path[] trainingDataPathHolder,
+            String[] modelPathHolder,
+            Set<String> trainOnlyImages,
+            Set<String> valOnlyImages) {
         Path tempDir = null;
         // Early returns and failures below skip the suspend; resume only what was suspended.
         boolean overlaySuspended = false;
@@ -2734,7 +2738,6 @@ public class TrainingWorkflow {
             if (overlaySuspended) {
                 OverlayService.getInstance().resumeAfterTraining();
             }
-            releaseTrainingLock();
             // Only clean up if the outer holder isn't managing this temp dir.
             // When the holder IS set, the dialog close handler cleans up
             // (allowing Review Training Areas to access the data first).
