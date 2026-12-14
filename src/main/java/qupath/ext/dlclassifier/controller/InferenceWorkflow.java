@@ -913,8 +913,8 @@ public class InferenceWorkflow {
         Path tempDir = null;
         int tileSize = inferenceConfig.getTileSize();
 
-        int poolSize = Math.min(4, Runtime.getRuntime().availableProcessors());
-        ExecutorService tilePool = Executors.newFixedThreadPool(poolSize);
+        BatchPreparer batchPreparer =
+                new BatchPreparer(Math.min(4, Runtime.getRuntime().availableProcessors()));
 
         try {
             tempDir = Files.createTempDirectory("dl-rendered-overlay-");
@@ -938,7 +938,7 @@ public class InferenceWorkflow {
                     nextPrepared = null;
                 } else {
                     List<TileProcessor.TileSpec> batch = tileSpecs.subList(i, end);
-                    currentBatch = prepareBatch(batch, tileProcessor, server, tilePool, contextScale, channelConfig);
+                    currentBatch = batchPreparer.prepare(batch, tileProcessor, server, contextScale, channelConfig);
                 }
 
                 // Pre-prepare next batch
@@ -947,8 +947,8 @@ public class InferenceWorkflow {
                 if (nextStart < tileSpecs.size()) {
                     int nextEnd = Math.min(nextStart + batchSize, tileSpecs.size());
                     List<TileProcessor.TileSpec> nextBatchSpecs = tileSpecs.subList(nextStart, nextEnd);
-                    nextBatchFuture = tilePool.submit(() ->
-                            prepareBatch(nextBatchSpecs, tileProcessor, server, tilePool, contextScale, channelConfig));
+                    nextBatchFuture = batchPreparer.prepareAhead(
+                            nextBatchSpecs, tileProcessor, server, contextScale, channelConfig);
                 }
 
                 // Run pixel inference (same as processRegionCore)
@@ -1028,7 +1028,7 @@ public class InferenceWorkflow {
                     byteMap, regionX, regionY, regionWidth, regionHeight);
 
         } finally {
-            tilePool.shutdownNow();
+            batchPreparer.close();
             if (tempDir != null) {
                 try {
                     Files.walk(tempDir).sorted(Comparator.reverseOrder()).forEach(path -> {
@@ -1179,12 +1179,64 @@ public class InferenceWorkflow {
      * @param dtype        "uint8" for 8-bit RGB fast path, "float32" for N-channel path
      * @param numChannels  number of channels per tile in the raw bytes
      */
-    private record PreparedBatch(
+    record PreparedBatch(
             byte[] rawBytes,
             List<String> tileIds,
             List<ClassifierClient.TileData> tileDataList,
             String dtype,
             int numChannels) {}
+
+    /** Reads and encodes rendered-overlay tile batches on its own threads. */
+    static final class BatchPreparer implements AutoCloseable {
+
+        private final ExecutorService tilePool;
+        private final ExecutorService aheadPool;
+
+        /**
+         * @param tileThreads number of threads that read tiles, at least 1
+         */
+        BatchPreparer(int tileThreads) {
+            this.tilePool = Executors.newFixedThreadPool(tileThreads);
+            this.aheadPool = Executors.newSingleThreadExecutor();
+        }
+
+        /**
+         * Prepares a batch on the calling thread, reading its tiles in parallel.
+         *
+         * @return prepared batch data
+         * @throws IOException if tile reading fails
+         */
+        PreparedBatch prepare(
+                List<TileProcessor.TileSpec> batch,
+                TileProcessor tileProcessor,
+                ImageServer<BufferedImage> server,
+                int contextScale,
+                ChannelConfiguration channelConfig)
+                throws IOException {
+            return prepareBatch(batch, tileProcessor, server, tilePool, contextScale, channelConfig);
+        }
+
+        /**
+         * Prepares a batch in the background while the caller does other work.
+         *
+         * @return the batch being prepared
+         */
+        Future<PreparedBatch> prepareAhead(
+                List<TileProcessor.TileSpec> batch,
+                TileProcessor tileProcessor,
+                ImageServer<BufferedImage> server,
+                int contextScale,
+                ChannelConfiguration channelConfig) {
+            return aheadPool.submit(() -> prepare(batch, tileProcessor, server, contextScale, channelConfig));
+        }
+
+        /** Stops the threads, interrupting any batch still being prepared. */
+        @Override
+        public void close() {
+            aheadPool.shutdownNow();
+            tilePool.shutdownNow();
+        }
+    }
 
     /**
      * Prepares a batch of tiles for inference by reading images and encoding
