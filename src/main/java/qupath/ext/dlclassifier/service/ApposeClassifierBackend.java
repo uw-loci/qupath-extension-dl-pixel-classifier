@@ -17,7 +17,12 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import org.apposed.appose.NDArray;
@@ -53,11 +58,6 @@ public class ApposeClassifierBackend implements ClassifierBackend {
     // Permits=1: serialize all overlay inference to avoid thread death.
     private static final Semaphore inferenceSemaphore = new Semaphore(1, true);
 
-    // Retry settings -- concurrent overlay inference or stale worker state can
-    // cause transient "thread death" errors when starting new tasks.
-    private static final int MAX_TASK_RETRIES = 3;
-    private static final long TASK_RETRY_DELAY_MS = 500;
-
     // Version compatibility warning from the Python package (set during health check)
     private static volatile String versionWarning;
 
@@ -78,6 +78,91 @@ public class ApposeClassifierBackend implements ClassifierBackend {
      */
     public record CheckpointInfo(String path, int lastEpoch, Map<String, Object> originalInputs) {}
 
+    /** One daemon thread that polls every running task's cancel check. */
+    private static final ScheduledExecutorService CANCEL_POLLER = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "DLClassifier-CancelPoll");
+        t.setDaemon(true);
+        // task.cancel() serializes its request through Groovy, which needs
+        // the extension's class loader.
+        t.setContextClassLoader(ApposeService.class.getClassLoader());
+        return t;
+    });
+
+    /**
+     * Cancels a running task, once, when the user asks.
+     * <p>
+     * Pass {@link #handle()} to {@link ApposeTaskRunner.Options#onCreated};
+     * while the watch is open it polls {@code cancelled} and, the first time
+     * it returns true for the current task, runs {@code beforeCancel} and
+     * sends Appose's cancel request. A canceled task makes
+     * {@link ApposeService#runTask} throw; {@link #canceled()} tells that
+     * apart from a failure.
+     */
+    private static final class CancelWatch implements AutoCloseable {
+        private final AtomicReference<Task> task = new AtomicReference<>();
+        private final AtomicReference<Task> canceledTask = new AtomicReference<>();
+        private final ScheduledFuture<?> poll;
+
+        /**
+         * @param what          names the job in log lines
+         * @param cancelled     the user's cancel request; null for none
+         * @param beforeCancel  run once before the cancel request is sent; may be null
+         * @param pollMs        how often to check
+         */
+        CancelWatch(String what, Supplier<Boolean> cancelled, Runnable beforeCancel, long pollMs) {
+            if (cancelled == null) {
+                poll = null;
+                return;
+            }
+            poll = CANCEL_POLLER.scheduleWithFixedDelay(
+                    () -> {
+                        Task t = task.get();
+                        if (t == null || t.status.isFinished() || canceledTask.get() == t) {
+                            return;
+                        }
+                        try {
+                            if (!Boolean.TRUE.equals(cancelled.get())) {
+                                return;
+                            }
+                            canceledTask.set(t);
+                            if (beforeCancel != null) {
+                                beforeCancel.run();
+                            }
+                            logger.info("{} cancel requested; asking Python to stop", what);
+                            t.cancel();
+                        } catch (RuntimeException e) {
+                            logger.warn("{} cancel check failed: {}", what, e.toString());
+                        }
+                    },
+                    pollMs,
+                    pollMs,
+                    TimeUnit.MILLISECONDS);
+        }
+
+        /** Receives each attempt's task. */
+        Consumer<Task> handle() {
+            return task::set;
+        }
+
+        /** The last task submitted, or null if none was. */
+        Task task() {
+            return task.get();
+        }
+
+        /** Whether the last task ended canceled. */
+        boolean canceled() {
+            Task t = task.get();
+            return t != null && t.status == org.apposed.appose.Service.TaskStatus.CANCELED;
+        }
+
+        @Override
+        public void close() {
+            if (poll != null) {
+                poll.cancel(false);
+            }
+        }
+    }
+
     // ==================== Health & Status ====================
 
     @Override
@@ -86,44 +171,23 @@ public class ApposeClassifierBackend implements ClassifierBackend {
             ApposeService appose = ApposeService.getInstance();
             if (!appose.isAvailable()) return false;
 
-            // Retry on "thread death" -- concurrent overlay inference or stale
-            // worker state can misroute errors to the health check task.
-            for (int attempt = 0; attempt < MAX_TASK_RETRIES; attempt++) {
-                try {
-                    Task task = appose.runTask("health_check", Map.of());
-                    Object healthy = task.outputs.get("healthy");
+            Task task = appose.runTask("health_check", Map.of());
+            Object healthy = task.outputs.get("healthy");
 
-                    // Read version compatibility info from health check
-                    Object warning = task.outputs.get("version_warning");
-                    if (warning instanceof String w && !w.isEmpty()) {
-                        versionWarning = w;
-                        logger.warn("Python package version mismatch: {}", w);
-                    } else {
-                        versionWarning = null;
-                        Object ver = task.outputs.get("server_version");
-                        Object req = task.outputs.get("required_version");
-                        if (ver != null) {
-                            logger.info("dlclassifier-server v{} (required >= {})", ver, req != null ? req : "?");
-                        }
-                    }
-
-                    return Boolean.TRUE.equals(healthy);
-                } catch (Exception e) {
-                    String msg = e.getMessage() != null ? e.getMessage() : "";
-                    if (msg.toLowerCase(Locale.ROOT).contains("thread death") && attempt < MAX_TASK_RETRIES - 1) {
-                        logger.debug(
-                                "Health check got transient 'thread death' "
-                                        + "(attempt {}/{}), retrying after {}ms...",
-                                attempt + 1,
-                                MAX_TASK_RETRIES,
-                                TASK_RETRY_DELAY_MS);
-                        Thread.sleep(TASK_RETRY_DELAY_MS);
-                        continue;
-                    }
-                    throw e;
+            // Read version compatibility info from health check
+            Object warning = task.outputs.get("version_warning");
+            if (warning instanceof String w && !w.isEmpty()) {
+                versionWarning = w;
+                logger.warn("Python package version mismatch: {}", w);
+            } else {
+                versionWarning = null;
+                Object ver = task.outputs.get("server_version");
+                Object req = task.outputs.get("required_version");
+                if (ver != null) {
+                    logger.info("dlclassifier-server v{} (required >= {})", ver, req != null ? req : "?");
                 }
             }
-            return false;
+            return Boolean.TRUE.equals(healthy);
         } catch (Exception e) {
             logger.debug("Appose health check failed: {}", e.getMessage());
             return false;
@@ -453,36 +517,16 @@ public class ApposeClassifierBackend implements ClassifierBackend {
         ClassLoader originalCL = Thread.currentThread().getContextClassLoader();
         Thread.currentThread().setContextClassLoader(extensionCL);
 
-        // "thread death" handling for training -- two layers (see warmUpWorker /
-        // restartWorker / executeTrainingTask):
-        //   1. PREEMPT: the long export above can leave the Appose worker idle
-        //      long enough to go stale; a stale worker emits "thread death" on
-        //      its first task afterward. Warm it up here on a trivial task so
-        //      the data-sensitive training task hits a live worker.
-        //   2. RECOVER: if a thread-death still slips through before Python
-        //      starts, executeTrainingTask restarts the worker (killing the
-        //      zombie relaunch Appose spawns) and retries the task once on the
-        //      fresh worker. Killing the worker first is what prevents the
-        //      duplicate GPU process that originally ruled out a naive retry --
-        //      the export dir stays intact (cleanup runs only after we return).
+        // The long export above can leave the Appose worker idle long enough
+        // to go stale, and a stale worker fails its next task before any
+        // Python runs. Warm it up on a trivial task so the training task hits
+        // a live worker; if one still slips through, ApposeService.runTask
+        // replaces the worker and retries before the export dir is cleaned up.
         appose.warmUpWorker();
         try {
-            return executeTrainingTask(appose, inputs, jobId, extensionCL, progressCallback, cancelledCheck);
+            return executeTrainingTask(appose, inputs, jobId, progressCallback, cancelledCheck);
         } finally {
             Thread.currentThread().setContextClassLoader(originalCL);
-        }
-    }
-
-    /**
-     * IOException subclass signaling whether Python started executing the
-     * training task before failing. Used to gate the pre-start retry safely.
-     */
-    private static final class TrainingStartedException extends IOException {
-        final boolean pythonStarted;
-
-        TrainingStartedException(String msg, Throwable cause, boolean pythonStarted) {
-            super(msg, cause);
-            this.pythonStarted = pythonStarted;
         }
     }
 
@@ -547,10 +591,10 @@ public class ApposeClassifierBackend implements ClassifierBackend {
             jobIdCallback.accept(jobId);
         }
 
-        // See SSL pretraining for the rationale; MAE shares the same race
-        // (worker dies on dispatch -> Java throws -> finally block deletes the
-        // temp tile dir while Appose's silent auto-retry is still running).
-        return runPretrainingWithThreadDeathRetry(
+        // A worker that dies on dispatch must be retried here, on a fresh
+        // worker: if it were thrown, the caller would delete the temp tile dir
+        // while Appose's relaunch of the task was still running on it.
+        return runPretraining(
                 appose,
                 "pretrain_mae",
                 inputs,
@@ -736,13 +780,11 @@ public class ApposeClassifierBackend implements ClassifierBackend {
             jobIdCallback.accept(jobId);
         }
 
-        // Retry once if Appose's worker dies before Python starts. Without this,
-        // the SSL/MAE poll loop bails on the FAILURE, the SetupDLClassifier
-        // finally-block wipes the temp tiles directory, and Appose's silent
-        // auto-retry then runs Python on an empty tile dir (1 image left ->
-        // BatchNorm-on-batch-of-1 crash). Mirrors the supervised retry at
-        // executeTrainingTask().
-        return runPretrainingWithThreadDeathRetry(
+        // A worker that dies on dispatch must be retried here, on a fresh
+        // worker: if it were thrown, the caller would delete the temp tile dir
+        // while Appose's relaunch of the task was still running on it (1 image
+        // left -> BatchNorm-on-batch-of-1 crash).
+        return runPretraining(
                 appose,
                 "pretrain_ssl",
                 inputs,
@@ -756,28 +798,18 @@ public class ApposeClassifierBackend implements ClassifierBackend {
     }
 
     /**
-     * Polls a pretraining task to completion. If the task fails with
-     * "thread death" before Python ever emits a progress event (i.e. the
-     * Appose worker died on receipt), recreates the task once with the same
-     * inputs and retries on a fresh worker. Returns the resulting
-     * TrainingResult once the (possibly retried) task finishes successfully
-     * or with a non-recoverable failure.
+     * Runs a pretraining task to completion, forwarding its progress and
+     * honoring the user's cancel. A stale worker before Python starts is
+     * retried by {@link ApposeService#runTask}; any other failure is thrown.
+     *
+     * @param cancelSaveModeSupplier the save mode ("best", "last", "none")
+     *                               to write to {@code cancelSignalPath}
+     *                               before canceling; may be null
+     * @param cancelSignalPath       file the Python cancel watcher polls; null
+     *                               to cancel through Appose only
+     * @return the result; a canceled run returns what Python saved
      */
-    private ClassifierClient.TrainingResult runPretrainingWithThreadDeathRetry(
-            ApposeService appose,
-            String taskName,
-            Map<String, Object> inputs,
-            String jobId,
-            String label,
-            Path outputDir,
-            Consumer<ClassifierClient.TrainingProgress> progressCallback,
-            Supplier<Boolean> cancelledCheck)
-            throws IOException {
-        return runPretrainingWithThreadDeathRetry(
-                appose, taskName, inputs, jobId, label, outputDir, progressCallback, cancelledCheck, null, null);
-    }
-
-    private ClassifierClient.TrainingResult runPretrainingWithThreadDeathRetry(
+    private ClassifierClient.TrainingResult runPretraining(
             ApposeService appose,
             String taskName,
             Map<String, Object> inputs,
@@ -789,142 +821,93 @@ public class ApposeClassifierBackend implements ClassifierBackend {
             Supplier<String> cancelSaveModeSupplier,
             Path cancelSignalPath)
             throws IOException {
-
-        for (int attempt = 0; attempt < 2; attempt++) {
-            Task task = appose.createTask(taskName, inputs);
-            boolean[] pythonStarted = {false};
-            boolean[] cancelSignalWritten = {false};
-
-            task.listen(event -> {
-                if (event.responseType == ResponseType.UPDATE && event.message != null) {
-                    pythonStarted[0] = true;
-                    try {
-                        JsonObject json = JsonParser.parseString(event.message).getAsJsonObject();
-                        Map<String, String> extraData = new HashMap<>();
-                        if (json.has("elapsed_sec"))
-                            extraData.put("elapsed_sec", json.get("elapsed_sec").getAsString());
-                        if (json.has("remaining_sec"))
-                            extraData.put(
-                                    "remaining_sec", json.get("remaining_sec").getAsString());
-                        if (json.has("epoch_sec"))
-                            extraData.put("epoch_sec", json.get("epoch_sec").getAsString());
-                        if (json.has("images_per_sec"))
-                            extraData.put(
-                                    "images_per_sec", json.get("images_per_sec").getAsString());
-                        if (json.has("config") && json.get("config").isJsonObject()) {
-                            JsonObject cfg = json.getAsJsonObject("config");
-                            if (cfg.has("message"))
-                                extraData.put("message", cfg.get("message").getAsString());
+        String what = label.toUpperCase(Locale.ROOT) + " pretraining";
+        Runnable writeCancelSignal = cancelSignalPath == null
+                ? null
+                : () -> writeCancelSignal(what, cancelSignalPath, cancelSaveModeSupplier);
+        // 100 ms, like Python's own cancel watcher, so a click reaches the
+        // training loop within about 200 ms plus the current batch.
+        try (CancelWatch cancel = new CancelWatch(what, cancelledCheck, writeCancelSignal, 100)) {
+            ApposeTaskRunner.Options options = new ApposeTaskRunner.Options()
+                    .onCreated(cancel.handle())
+                    .listener(event -> {
+                        if (event.responseType == ResponseType.UPDATE && event.message != null) {
+                            forwardPretrainingProgress(event.message, label, progressCallback);
                         }
-
-                        ClassifierClient.TrainingProgress progress = new ClassifierClient.TrainingProgress(
-                                json.has("epoch") ? json.get("epoch").getAsInt() : 0,
-                                json.has("total_epochs")
-                                        ? json.get("total_epochs").getAsInt()
-                                        : 0,
-                                json.has("train_loss") ? json.get("train_loss").getAsDouble() : 0.0,
-                                json.has("val_loss") ? json.get("val_loss").getAsDouble() : 0.0,
-                                json.has("accuracy") ? json.get("accuracy").getAsDouble() : 0.0,
-                                json.has("mean_iou") ? json.get("mean_iou").getAsDouble() : 0.0,
-                                Map.of(),
-                                Map.of(),
-                                json.has("device") ? json.get("device").getAsString() : "",
-                                json.has("device_info")
-                                        ? json.get("device_info").getAsString()
-                                        : "",
-                                json.has("status") ? json.get("status").getAsString() : "",
-                                json.has("setup_phase")
-                                        ? json.get("setup_phase").getAsString()
-                                        : "",
-                                extraData);
-                        if (progressCallback != null) {
-                            progressCallback.accept(progress);
-                        }
-                    } catch (Exception e) {
-                        logger.warn("Failed to parse {} pretraining progress: {}", label, e.getMessage());
-                    }
+                    });
+            try {
+                Task task = appose.runTask(taskName, inputs, options);
+                return buildPretrainingResult(task, jobId, label, inputs, outputDir);
+            } catch (IOException e) {
+                if (cancel.canceled()) {
+                    logger.info("{} canceled by user", what);
+                    return buildPretrainingResult(cancel.task(), jobId, label, inputs, outputDir);
                 }
-            });
-
-            task.start();
-            while (!task.status.isFinished()) {
-                if (cancelledCheck != null && cancelledCheck.get()) {
-                    // Write the chosen save mode ("best" / "last" / "none")
-                    // to the cancel signal file BEFORE telling Appose to
-                    // cancel. Python's watcher polls this path and reads
-                    // the mode string when handling cancellation, so the
-                    // user's pick from the JavaFX dialog is honored. We
-                    // only write once per task to avoid spamming the
-                    // filesystem on every poll cycle. If no supplier is
-                    // wired (older callers), we still touch the file with
-                    // "best" so Python's polling has a faster signal than
-                    // Appose's task.cancel_requested round-trip.
-                    if (!cancelSignalWritten[0] && cancelSignalPath != null) {
-                        String mode = "best";
-                        if (cancelSaveModeSupplier != null) {
-                            try {
-                                String supplied = cancelSaveModeSupplier.get();
-                                if (supplied != null && !supplied.isBlank()) {
-                                    mode = supplied;
-                                }
-                            } catch (Exception ex) {
-                                logger.debug(
-                                        "cancelSaveModeSupplier threw {}; " + "defaulting mode=best", ex.toString());
-                            }
-                        }
-                        try {
-                            Files.writeString(cancelSignalPath, mode);
-                            logger.info(
-                                    "{} pretraining cancel signal written: " + "mode={} path={}",
-                                    label.toUpperCase(Locale.ROOT),
-                                    mode,
-                                    cancelSignalPath);
-                            cancelSignalWritten[0] = true;
-                        } catch (IOException io) {
-                            logger.warn("Failed to write cancel signal {}: {}", cancelSignalPath, io.toString());
-                        }
-                    }
-                    task.cancel();
-                    logger.info("{} pretraining canceled by user", label.toUpperCase(Locale.ROOT));
-                }
-                try {
-                    // Tighter polling than the previous 200 ms reduces the
-                    // worst-case lag between cancel click and the cancel
-                    // signal being visible to Python. Python's watcher
-                    // polls at 100 ms now too, so end-to-end click->break
-                    // is bounded by ~200 ms plus the current batch.
-                    Thread.sleep(100);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    task.cancel();
-                    throw new IOException(label.toUpperCase(Locale.ROOT) + " pretraining interrupted", e);
-                }
+                throw new IOException(what + " failed: " + taskError(cancel.task(), e), e);
             }
-
-            if (task.status == org.apposed.appose.Service.TaskStatus.FAILED) {
-                String err = task.error == null ? "" : task.error;
-                boolean isThreadDeath = err.toLowerCase(Locale.ROOT).contains("thread death");
-                if (isThreadDeath && !pythonStarted[0] && attempt == 0) {
-                    logger.warn(
-                            "{} pretraining hit 'thread death' before Python started "
-                                    + "(stale Appose worker); retrying on a fresh task. "
-                                    + "Error: {}",
-                            label.toUpperCase(Locale.ROOT),
-                            err);
-                    try {
-                        Thread.sleep(500);
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                        throw new IOException("Interrupted during " + label + " pretraining retry", ie);
-                    }
-                    continue;
-                }
-                throw new IOException(label.toUpperCase(Locale.ROOT) + " pretraining failed: " + err);
-            }
-
-            return buildPretrainingResult(task, jobId, label, inputs, outputDir);
         }
-        throw new IOException(label.toUpperCase(Locale.ROOT) + " pretraining retry loop exited unexpectedly");
+    }
+
+    /**
+     * Writes the user's save mode to the cancel signal file Python polls, so
+     * the choice from the cancel dialog is honored. Defaults to "best".
+     */
+    private static void writeCancelSignal(String what, Path signal, Supplier<String> saveMode) {
+        String mode = "best";
+        if (saveMode != null) {
+            try {
+                String supplied = saveMode.get();
+                if (supplied != null && !supplied.isBlank()) {
+                    mode = supplied;
+                }
+            } catch (RuntimeException e) {
+                logger.warn("{}: reading the cancel save mode failed ({}); saving the best model", what, e.toString());
+            }
+        }
+        try {
+            Files.writeString(signal, mode);
+            logger.info("{} cancel signal written: mode={} path={}", what, mode, signal);
+        } catch (IOException io) {
+            logger.warn("Failed to write cancel signal {}: {}", signal, io.toString());
+        }
+    }
+
+    /** Parses one pretraining progress UPDATE and hands it to the callback. */
+    private static void forwardPretrainingProgress(
+            String message, String label, Consumer<ClassifierClient.TrainingProgress> progressCallback) {
+        try {
+            JsonObject json = JsonParser.parseString(message).getAsJsonObject();
+            Map<String, String> extraData = new HashMap<>();
+            for (String key : List.of("elapsed_sec", "remaining_sec", "epoch_sec", "images_per_sec")) {
+                if (json.has(key)) {
+                    extraData.put(key, json.get(key).getAsString());
+                }
+            }
+            if (json.has("config") && json.get("config").isJsonObject()) {
+                JsonObject cfg = json.getAsJsonObject("config");
+                if (cfg.has("message"))
+                    extraData.put("message", cfg.get("message").getAsString());
+            }
+            ClassifierClient.TrainingProgress progress = new ClassifierClient.TrainingProgress(
+                    json.has("epoch") ? json.get("epoch").getAsInt() : 0,
+                    json.has("total_epochs") ? json.get("total_epochs").getAsInt() : 0,
+                    json.has("train_loss") ? json.get("train_loss").getAsDouble() : 0.0,
+                    json.has("val_loss") ? json.get("val_loss").getAsDouble() : 0.0,
+                    json.has("accuracy") ? json.get("accuracy").getAsDouble() : 0.0,
+                    json.has("mean_iou") ? json.get("mean_iou").getAsDouble() : 0.0,
+                    Map.of(),
+                    Map.of(),
+                    json.has("device") ? json.get("device").getAsString() : "",
+                    json.has("device_info") ? json.get("device_info").getAsString() : "",
+                    json.has("status") ? json.get("status").getAsString() : "",
+                    json.has("setup_phase") ? json.get("setup_phase").getAsString() : "",
+                    extraData);
+            if (progressCallback != null) {
+                progressCallback.accept(progress);
+            }
+        } catch (RuntimeException e) {
+            logger.warn("Failed to parse {} pretraining progress: {}", label, e.getMessage());
+        }
     }
 
     /**
@@ -979,59 +962,17 @@ public class ApposeClassifierBackend implements ClassifierBackend {
             jobIdCallback.accept(newJobId);
         }
 
-        Task task = appose.createTask(taskName, inputs);
-        task.listen(event -> {
-            if (event.responseType == ResponseType.UPDATE && event.message != null) {
-                try {
-                    JsonObject json = JsonParser.parseString(event.message).getAsJsonObject();
-                    Map<String, String> extraData = new HashMap<>();
-                    if (json.has("config") && json.get("config").isJsonObject()) {
-                        JsonObject cfg = json.getAsJsonObject("config");
-                        if (cfg.has("message"))
-                            extraData.put("message", cfg.get("message").getAsString());
-                    }
-                    ClassifierClient.TrainingProgress progress = new ClassifierClient.TrainingProgress(
-                            json.has("epoch") ? json.get("epoch").getAsInt() : 0,
-                            json.has("total_epochs") ? json.get("total_epochs").getAsInt() : 0,
-                            json.has("train_loss") ? json.get("train_loss").getAsDouble() : 0.0,
-                            json.has("val_loss") ? json.get("val_loss").getAsDouble() : 0.0,
-                            0.0,
-                            0.0,
-                            Map.of(),
-                            Map.of(),
-                            json.has("device") ? json.get("device").getAsString() : "",
-                            json.has("device_info") ? json.get("device_info").getAsString() : "",
-                            json.has("status") ? json.get("status").getAsString() : "",
-                            json.has("setup_phase") ? json.get("setup_phase").getAsString() : "",
-                            extraData);
-                    if (progressCallback != null) {
-                        progressCallback.accept(progress);
-                    }
-                } catch (Exception e) {
-                    logger.debug("Failed to parse resume progress: {}", e.getMessage());
-                }
-            }
-        });
-
-        task.start();
-        while (!task.status.isFinished()) {
-            if (cancelledCheck != null && cancelledCheck.get()) {
-                task.cancel();
-                logger.info("Resumed pretraining canceled by user");
-            }
-            try {
-                Thread.sleep(200);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                task.cancel();
-                throw new IOException("Resumed pretraining interrupted", e);
-            }
-        }
-        if (task.status == org.apposed.appose.Service.TaskStatus.FAILED) {
-            throw new IOException("Resumed pretraining failed: " + task.error);
-        }
-        return buildPretrainingResult(
-                task, newJobId, "pretrain_ssl".equals(taskName) ? "ssl" : "mae", inputs, outputDir);
+        return runPretraining(
+                appose,
+                taskName,
+                inputs,
+                newJobId,
+                "pretrain_ssl".equals(taskName) ? "ssl" : "mae",
+                outputDir,
+                progressCallback,
+                cancelledCheck,
+                null,
+                null);
     }
 
     /**
@@ -1154,7 +1095,7 @@ public class ApposeClassifierBackend implements ClassifierBackend {
         Thread.currentThread().setContextClassLoader(extensionCL);
         try {
             ClassifierClient.TrainingResult result =
-                    executeTrainingTask(appose, inputs, newJobId, extensionCL, progressCallback, cancelledCheck);
+                    executeTrainingTask(appose, inputs, newJobId, progressCallback, cancelledCheck);
             // If paused again, store checkpoint for next resume
             if (result.isPaused() && result.checkpointPath() != null) {
                 storeCheckpointInfo(newJobId, result.checkpointPath(), result.lastEpoch(), inputs);
@@ -1219,198 +1160,133 @@ public class ApposeClassifierBackend implements ClassifierBackend {
         return checkpointStore.get(jobId);
     }
 
+    /** The error Python reported for {@code task}, or the exception's message when there is none. */
+    private static String taskError(Task task, IOException e) {
+        return task != null && task.error != null && !task.error.isBlank() ? task.error : e.getMessage();
+    }
+
     /**
-     * Executes a training task via Appose, recovering once from a stale-worker
-     * "thread death".
+     * The result of a canceled training run. Python saves both the best-epoch
+     * and the last-epoch model on cancel, so every available output is read.
+     */
+    private static ClassifierClient.TrainingResult canceledTrainingResult(Task task, String jobId) {
+        logger.info("Training canceled via Appose");
+        // Python saves both best-epoch and last-epoch models on cancel.
+        // Read all available outputs for the cancel result.
+        String cancelBestPath = null;
+        String cancelLastPath = null;
+        int cancelBestEpoch = 0;
+        double cancelBestMIoU = 0.0;
+        double cancelLoss = 0.0;
+        double cancelAcc = 0.0;
+        int cancelLastEpoch = 0;
+        int cancelTotalEpochs = 0;
+        String cancelCheckpoint = null;
+        if (task.outputs != null) {
+            String mp = String.valueOf(task.outputs.getOrDefault("model_path", ""));
+            if (!mp.isEmpty() && !"null".equals(mp)) cancelBestPath = mp;
+            String lp = String.valueOf(task.outputs.getOrDefault("last_model_path", ""));
+            if (!lp.isEmpty() && !"null".equals(lp)) cancelLastPath = lp;
+            cancelBestEpoch =
+                    task.outputs.containsKey("best_epoch") ? ((Number) task.outputs.get("best_epoch")).intValue() : 0;
+            cancelBestMIoU = task.outputs.containsKey("best_mean_iou")
+                    ? ((Number) task.outputs.get("best_mean_iou")).doubleValue()
+                    : 0.0;
+            cancelLoss = task.outputs.containsKey("final_loss")
+                    ? ((Number) task.outputs.get("final_loss")).doubleValue()
+                    : 0.0;
+            cancelAcc = task.outputs.containsKey("final_accuracy")
+                    ? ((Number) task.outputs.get("final_accuracy")).doubleValue()
+                    : 0.0;
+            cancelLastEpoch =
+                    task.outputs.containsKey("last_epoch") ? ((Number) task.outputs.get("last_epoch")).intValue() : 0;
+            cancelTotalEpochs = task.outputs.containsKey("total_epochs")
+                    ? ((Number) task.outputs.get("total_epochs")).intValue()
+                    : 0;
+            String cp = String.valueOf(task.outputs.getOrDefault("checkpoint_path", ""));
+            if (!cp.isEmpty() && !"null".equals(cp)) cancelCheckpoint = cp;
+        }
+        if (cancelBestPath != null) {
+            logger.info(
+                    "Cancel with save: best model={}, last model={}, epoch {}/{}",
+                    cancelBestPath,
+                    cancelLastPath,
+                    cancelLastEpoch,
+                    cancelTotalEpochs);
+        }
+        // Extract focus class info from cancel result
+        String cancelFocusName = null;
+        double cancelFocusIoU = 0.0;
+        boolean cancelFocusMet = true;
+        if (task.outputs != null && task.outputs.containsKey("focus_class_name")) {
+            cancelFocusName = String.valueOf(task.outputs.get("focus_class_name"));
+            cancelFocusIoU = task.outputs.containsKey("focus_class_iou")
+                    ? ((Number) task.outputs.get("focus_class_iou")).doubleValue()
+                    : 0.0;
+            cancelFocusMet = task.outputs.containsKey("focus_class_target_met")
+                    ? (Boolean) task.outputs.get("focus_class_target_met")
+                    : true;
+        }
+        return new ClassifierClient.TrainingResult(
+                jobId,
+                cancelBestPath,
+                cancelLoss,
+                cancelAcc,
+                cancelBestEpoch,
+                cancelBestMIoU,
+                false,
+                cancelLastEpoch,
+                cancelTotalEpochs,
+                cancelCheckpoint,
+                true,
+                cancelLastPath,
+                cancelFocusName,
+                cancelFocusIoU,
+                cancelFocusMet);
+    }
+
+    /**
+     * Runs a training task to completion, forwarding its progress and honoring
+     * the user's cancel.
      * <p>
-     * If the worker emits "thread death" <em>before any Python ran</em>
-     * (pythonStarted == false), Appose has dropped the task and relaunched it as
-     * an unobservable zombie in the same worker. We restart the worker -- which
-     * kills that zombie, so there is never a duplicate GPU training process --
-     * and retry the task once on the fresh worker. The export data dir is still
-     * intact at this point (the caller cleans it up only after this method
-     * returns or throws), so the retry has everything it needs. Any other
-     * failure, or a thread-death after Python started, propagates unchanged.
+     * A stale worker that fails before any Python ran is replaced and the task
+     * retried once by {@link ApposeService#runTask}; killing the worker first
+     * is what stops Appose's hidden relaunch from running a second training
+     * beside the retry. The export data dir is still intact then, because the
+     * caller cleans it up only after this method returns or throws. Any other
+     * failure is thrown.
      */
     private ClassifierClient.TrainingResult executeTrainingTask(
             ApposeService appose,
             Map<String, Object> inputs,
             String jobId,
-            ClassLoader extensionCL,
             Consumer<ClassifierClient.TrainingProgress> progressCallback,
             Supplier<Boolean> cancelledCheck)
             throws IOException {
-        for (int attempt = 0; ; attempt++) {
+        Task task;
+        try (CancelWatch cancel = new CancelWatch("Training", cancelledCheck, null, 500)) {
+            ApposeTaskRunner.Options options = new ApposeTaskRunner.Options()
+                    .onCreated(cancel.handle())
+                    .listener(event -> {
+                        if (event.responseType == ResponseType.UPDATE && event.message != null) {
+                            try {
+                                ClassifierClient.TrainingProgress progress = parseProgressJson(event.message);
+                                if (progressCallback != null) {
+                                    progressCallback.accept(progress);
+                                }
+                            } catch (Exception e) {
+                                logger.debug("Failed to parse training progress: {}", e.getMessage());
+                            }
+                        }
+                    });
             try {
-                return executeTrainingTaskOnce(appose, inputs, jobId, extensionCL, progressCallback, cancelledCheck);
-            } catch (TrainingStartedException e) {
-                boolean threadDeath = e.getMessage() != null
-                        && e.getMessage().toLowerCase(Locale.ROOT).contains("thread death");
-                if (!e.pythonStarted && threadDeath && attempt == 0) {
-                    logger.warn("Training hit 'thread death' before Python started (stale Appose worker). "
-                            + "Restarting the worker to kill any zombie relaunch, then retrying once.");
-                    try {
-                        appose.restartWorker();
-                    } catch (IOException re) {
-                        logger.error("Worker restart after thread-death failed: {}", re.getMessage());
-                        throw e; // give up; surface the original failure
-                    }
-                    // Keep the same TCCL the caller set for Appose JSON serialization.
-                    Thread.currentThread().setContextClassLoader(extensionCL);
-                    continue;
+                task = appose.runTask("train", inputs, options);
+            } catch (IOException e) {
+                if (cancel.canceled()) {
+                    return canceledTrainingResult(cancel.task(), jobId);
                 }
-                throw e;
+                throw new IOException("Training failed: " + taskError(cancel.task(), e), e);
             }
-        }
-    }
-
-    /**
-     * Executes a training task via Appose exactly once. No retry -- the retry
-     * decision (and stale-worker recovery) lives in {@link #executeTrainingTask}.
-     */
-    private ClassifierClient.TrainingResult executeTrainingTaskOnce(
-            ApposeService appose,
-            Map<String, Object> inputs,
-            String jobId,
-            ClassLoader extensionCL,
-            Consumer<ClassifierClient.TrainingProgress> progressCallback,
-            Supplier<Boolean> cancelledCheck)
-            throws IOException {
-
-        Task task = appose.createTask("train", inputs);
-
-        // Track whether Python ever emitted a progress update. Used by the
-        // caller to decide if a "thread death" failure is safely retryable
-        // (no progress = worker died before any training code ran).
-        final boolean[] pythonStarted = {false};
-
-        // Listen for progress events
-        task.listen(event -> {
-            if (event.responseType == ResponseType.UPDATE && event.message != null) {
-                pythonStarted[0] = true;
-                try {
-                    ClassifierClient.TrainingProgress progress = parseProgressJson(event.message);
-                    if (progressCallback != null) {
-                        progressCallback.accept(progress);
-                    }
-                } catch (Exception e) {
-                    logger.debug("Failed to parse training progress: {}", e.getMessage());
-                }
-            }
-        });
-
-        // Start the task
-        task.start();
-
-        // Poll for cancellation in a background thread.
-        // The cancel thread also needs TCCL because task.cancel()
-        // sends a JSON message via Groovy serialization.
-        Thread cancelThread = new Thread(
-                () -> {
-                    Thread.currentThread().setContextClassLoader(extensionCL);
-                    while (!task.status.isFinished()) {
-                        if (cancelledCheck != null && cancelledCheck.get()) {
-                            logger.info("Training cancel requested, sending to Appose task");
-                            task.cancel();
-                            break;
-                        }
-                        try {
-                            Thread.sleep(500);
-                        } catch (InterruptedException e) {
-                            Thread.currentThread().interrupt();
-                            break;
-                        }
-                    }
-                },
-                "DLClassifier-ApposeTrainCancel");
-        cancelThread.setDaemon(true);
-        cancelThread.start();
-
-        // Wait for completion
-        try {
-            task.waitFor();
-        } catch (Exception e) {
-            if (task.status == org.apposed.appose.Service.TaskStatus.CANCELED) {
-                logger.info("Training canceled via Appose");
-                // Python saves both best-epoch and last-epoch models on cancel.
-                // Read all available outputs for the cancel result.
-                String cancelBestPath = null;
-                String cancelLastPath = null;
-                int cancelBestEpoch = 0;
-                double cancelBestMIoU = 0.0;
-                double cancelLoss = 0.0;
-                double cancelAcc = 0.0;
-                int cancelLastEpoch = 0;
-                int cancelTotalEpochs = 0;
-                String cancelCheckpoint = null;
-                if (task.outputs != null) {
-                    String mp = String.valueOf(task.outputs.getOrDefault("model_path", ""));
-                    if (!mp.isEmpty() && !"null".equals(mp)) cancelBestPath = mp;
-                    String lp = String.valueOf(task.outputs.getOrDefault("last_model_path", ""));
-                    if (!lp.isEmpty() && !"null".equals(lp)) cancelLastPath = lp;
-                    cancelBestEpoch = task.outputs.containsKey("best_epoch")
-                            ? ((Number) task.outputs.get("best_epoch")).intValue()
-                            : 0;
-                    cancelBestMIoU = task.outputs.containsKey("best_mean_iou")
-                            ? ((Number) task.outputs.get("best_mean_iou")).doubleValue()
-                            : 0.0;
-                    cancelLoss = task.outputs.containsKey("final_loss")
-                            ? ((Number) task.outputs.get("final_loss")).doubleValue()
-                            : 0.0;
-                    cancelAcc = task.outputs.containsKey("final_accuracy")
-                            ? ((Number) task.outputs.get("final_accuracy")).doubleValue()
-                            : 0.0;
-                    cancelLastEpoch = task.outputs.containsKey("last_epoch")
-                            ? ((Number) task.outputs.get("last_epoch")).intValue()
-                            : 0;
-                    cancelTotalEpochs = task.outputs.containsKey("total_epochs")
-                            ? ((Number) task.outputs.get("total_epochs")).intValue()
-                            : 0;
-                    String cp = String.valueOf(task.outputs.getOrDefault("checkpoint_path", ""));
-                    if (!cp.isEmpty() && !"null".equals(cp)) cancelCheckpoint = cp;
-                }
-                if (cancelBestPath != null) {
-                    logger.info(
-                            "Cancel with save: best model={}, last model={}, epoch {}/{}",
-                            cancelBestPath,
-                            cancelLastPath,
-                            cancelLastEpoch,
-                            cancelTotalEpochs);
-                }
-                // Extract focus class info from cancel result
-                String cancelFocusName = null;
-                double cancelFocusIoU = 0.0;
-                boolean cancelFocusMet = true;
-                if (task.outputs != null && task.outputs.containsKey("focus_class_name")) {
-                    cancelFocusName = String.valueOf(task.outputs.get("focus_class_name"));
-                    cancelFocusIoU = task.outputs.containsKey("focus_class_iou")
-                            ? ((Number) task.outputs.get("focus_class_iou")).doubleValue()
-                            : 0.0;
-                    cancelFocusMet = task.outputs.containsKey("focus_class_target_met")
-                            ? (Boolean) task.outputs.get("focus_class_target_met")
-                            : true;
-                }
-                return new ClassifierClient.TrainingResult(
-                        jobId,
-                        cancelBestPath,
-                        cancelLoss,
-                        cancelAcc,
-                        cancelBestEpoch,
-                        cancelBestMIoU,
-                        false,
-                        cancelLastEpoch,
-                        cancelTotalEpochs,
-                        cancelCheckpoint,
-                        true,
-                        cancelLastPath,
-                        cancelFocusName,
-                        cancelFocusIoU,
-                        cancelFocusMet);
-            }
-            // Wrap so the caller can distinguish "worker died before Python ran"
-            // (safe to retry) from "Python was running training" (NOT safe --
-            // risks a duplicate GPU training process).
-            throw new TrainingStartedException("Training failed: " + task.error, e, pythonStarted[0]);
         }
 
         // Check if training was paused (not cancelled, not failed)
@@ -1537,73 +1413,42 @@ public class ApposeClassifierBackend implements ClassifierBackend {
             inputs.put("class_colors", classColors);
         }
 
-        ClassLoader extensionCL = ApposeService.class.getClassLoader();
-        ClassLoader originalCL = Thread.currentThread().getContextClassLoader();
-        Thread.currentThread().setContextClassLoader(extensionCL);
-
-        try {
-            Task task = appose.createTask("evaluate_tiles", inputs);
-
-            // Listen for progress events
-            task.listen(event -> {
-                if (event.responseType == ResponseType.UPDATE && event.message != null) {
-                    try {
-                        JsonObject msg = JsonParser.parseString(event.message).getAsJsonObject();
-                        int currentTile = msg.has("current_tile")
-                                ? msg.get("current_tile").getAsInt()
-                                : 0;
-                        int totalTiles =
-                                msg.has("total_tiles") ? msg.get("total_tiles").getAsInt() : 0;
-                        if (progressCallback != null) {
-                            progressCallback.accept(new ClassifierClient.EvaluationProgress(
-                                    currentTile,
-                                    totalTiles,
-                                    String.format("Evaluating tile %d/%d", currentTile, totalTiles)));
-                        }
-                    } catch (Exception e) {
-                        logger.debug("Failed to parse evaluation progress: {}", e.getMessage());
-                    }
-                }
-            });
-
-            task.start();
-
-            // Poll for cancellation
-            Thread cancelThread = new Thread(
-                    () -> {
-                        Thread.currentThread().setContextClassLoader(extensionCL);
-                        while (!task.status.isFinished()) {
-                            if (cancelledCheck != null && cancelledCheck.get()) {
-                                logger.info("Evaluation cancel requested");
-                                task.cancel();
-                                break;
-                            }
+        try (CancelWatch cancel = new CancelWatch("Evaluation", cancelledCheck, null, 500)) {
+            ApposeTaskRunner.Options options = new ApposeTaskRunner.Options()
+                    .onCreated(cancel.handle())
+                    .listener(event -> {
+                        if (event.responseType == ResponseType.UPDATE && event.message != null) {
                             try {
-                                Thread.sleep(500);
-                            } catch (InterruptedException e) {
-                                Thread.currentThread().interrupt();
-                                break;
+                                JsonObject msg =
+                                        JsonParser.parseString(event.message).getAsJsonObject();
+                                int currentTile = msg.has("current_tile")
+                                        ? msg.get("current_tile").getAsInt()
+                                        : 0;
+                                int totalTiles = msg.has("total_tiles")
+                                        ? msg.get("total_tiles").getAsInt()
+                                        : 0;
+                                if (progressCallback != null) {
+                                    progressCallback.accept(new ClassifierClient.EvaluationProgress(
+                                            currentTile,
+                                            totalTiles,
+                                            String.format("Evaluating tile %d/%d", currentTile, totalTiles)));
+                                }
+                            } catch (Exception e) {
+                                logger.debug("Failed to parse evaluation progress: {}", e.getMessage());
                             }
                         }
-                    },
-                    "DLClassifier-ApposeEvalCancel");
-            cancelThread.setDaemon(true);
-            cancelThread.start();
-
-            task.waitFor();
-
-            // Parse results
-            String resultsJson = String.valueOf(task.outputs.get("results"));
-            return parseEvaluationResults(resultsJson);
-
-        } catch (Exception e) {
-            if (e.getMessage() != null && e.getMessage().contains("CANCELED")) {
-                logger.info("Evaluation canceled");
-                return List.of();
+                    });
+            Task task;
+            try {
+                task = appose.runTask("evaluate_tiles", inputs, options);
+            } catch (IOException e) {
+                if (cancel.canceled()) {
+                    logger.info("Evaluation canceled");
+                    return List.of();
+                }
+                throw new IOException("Evaluation failed: " + taskError(cancel.task(), e), e);
             }
-            throw new IOException("Evaluation failed: " + e.getMessage(), e);
-        } finally {
-            Thread.currentThread().setContextClassLoader(originalCL);
+            return parseEvaluationResults(String.valueOf(task.outputs.get("results")));
         }
     }
 
@@ -1809,11 +1654,6 @@ public class ApposeClassifierBackend implements ClassifierBackend {
                 reflectionPadding);
     }
 
-    /** Maximum retry attempts for transient "thread death" errors from Appose. */
-    private static final int MAX_THREAD_DEATH_RETRIES = 2;
-    /** Delay between retry attempts to let Appose Python threads clean up. */
-    private static final long THREAD_DEATH_RETRY_DELAY_MS = 100;
-
     /**
      * Single-tile pixel inference with full shared-memory round-trip.
      * No file I/O: the probability map comes back through shared memory and
@@ -1825,13 +1665,11 @@ public class ApposeClassifierBackend implements ClassifierBackend {
      * and QuPath's tile-rendering threads don't have the extension classloader
      * as their TCCL.
      * <p>
-     * Includes retry logic for transient "thread death" errors from Appose.
-     * These occur when a stale Python worker thread's death message is
-     * misrouted to the currently-active task. The actual inference completes
-     * successfully but the COMPLETION arrives after Appose already reported
-     * FAILURE. Retrying with a new task resolves this.
+     * A tile that meets a stale worker before its Python starts is retried
+     * once by {@link ApposeService#runTask}; a tile that fails after that is
+     * not sent again, and QuPath asks for it again on the next repaint.
      */
-    private ClassifierClient.PixelInferenceResult runSingleTilePixelInference(
+    ClassifierClient.PixelInferenceResult runSingleTilePixelInference(
             ApposeService appose,
             String modelPath,
             byte[] rawTileBytes,
@@ -1857,92 +1695,59 @@ public class ApposeClassifierBackend implements ClassifierBackend {
 
         try {
             return ApposeService.withExtensionClassLoader(() -> {
-                IOException lastError = null;
-
-                for (int attempt = 0; attempt < MAX_THREAD_DEATH_RETRIES; attempt++) {
-                    // Shared-memory (H, W, C) float32 input tile, fresh per attempt.
-                    // uint8 values are kept in [0, 255] (not divided by 255) because
-                    // normalization expects raw pixel values matching training stats.
-                    NDArray inputNd = "uint8".equals(dtype)
-                            ? ApposeArrays.float32FromUint8Bytes(rawTileBytes, tileHeight, tileWidth, numChannels)
-                            : ApposeArrays.float32FromLittleEndianBytes(
-                                    rawTileBytes, tileHeight, tileWidth, numChannels);
-
-                    try {
-
-                        // Build input config dict
-                        Map<String, Object> inputConfig = buildInputConfig(channelConfig);
-
-                        Map<String, Object> inputs = new HashMap<>();
-                        inputs.put("model_path", modelPath);
-                        inputs.put("tile_data", inputNd);
-                        inputs.put("tile_height", tileHeight);
-                        inputs.put("tile_width", tileWidth);
-                        inputs.put("num_channels", numChannels);
-                        inputs.put("input_config", inputConfig);
-                        inputs.put("reflection_padding", reflectionPadding);
-                        if (inferenceConfig.isUseTTA()) {
-                            inputs.put("use_tta", true);
-                        }
-                        if (inferenceConfig.isUseCompactArgmaxOutput()) {
-                            inputs.put("output_format", "argmax_uint8");
-                        }
-                        if (DLClassifierPreferences.isExperimentalTensorRT()) {
-                            inputs.put("use_tensorrt", true);
-                        }
-                        if (DLClassifierPreferences.isExperimentalInt8()) {
-                            inputs.put("use_int8", true);
-                        }
-
-                        Task task = appose.runTask("inference_pixel", inputs);
-
-                        int numClasses = ((Number) task.outputs.get("num_classes")).intValue();
-                        NDArray resultNd = (NDArray) task.outputs.get("probabilities");
-
-                        try {
-                            // Copy the result out of shared memory and hand it
-                            // straight to the caller. The copy is required
-                            // because resultNd is closed in the finally block
-                            // below, but it must NOT go via a file: this runs on
-                            // every tile of an interactive overlay, and writing
-                            // the probability map out only to read it back was
-                            // the single largest per-tile cost. Phase 3c: content
-                            // is either (C,H,W) float32 probabilities or (H,W)
-                            // uint8 argmax -- Java knows which via inferenceConfig.
-                            ByteBuffer resultBuf = resultNd.buffer().order(ByteOrder.nativeOrder());
-                            byte[] resultBytes = new byte[resultBuf.remaining()];
-                            resultBuf.get(resultBytes);
-
-                            Map<String, ClassifierClient.TileOutput> outputs =
-                                    Map.of(tileId, ClassifierClient.TileOutput.ofBytes(tileId, resultBytes));
-                            return new ClassifierClient.PixelInferenceResult(outputs, numClasses);
-                        } finally {
-                            resultNd.close();
-                        }
-                    } catch (IOException e) {
-                        String msg = e.getMessage() != null ? e.getMessage() : "";
-                        if (msg.toLowerCase(Locale.ROOT).contains("thread death")
-                                && attempt < MAX_THREAD_DEATH_RETRIES - 1) {
-                            lastError = e;
-                            logger.debug(
-                                    "Thread death on attempt {}, retrying after {}ms delay",
-                                    attempt + 1,
-                                    THREAD_DEATH_RETRY_DELAY_MS);
-                            try {
-                                Thread.sleep(THREAD_DEATH_RETRY_DELAY_MS);
-                            } catch (InterruptedException ie) {
-                                Thread.currentThread().interrupt();
-                                throw new IOException("Interrupted during thread death retry", ie);
-                            }
-                            continue;
-                        }
-                        throw e;
-                    } finally {
-                        inputNd.close();
+                // Shared-memory (H, W, C) float32 input tile. uint8 values are
+                // kept in [0, 255] (not divided by 255) because normalization
+                // expects raw pixel values matching training stats.
+                NDArray inputNd = "uint8".equals(dtype)
+                        ? ApposeArrays.float32FromUint8Bytes(rawTileBytes, tileHeight, tileWidth, numChannels)
+                        : ApposeArrays.float32FromLittleEndianBytes(rawTileBytes, tileHeight, tileWidth, numChannels);
+                try {
+                    Map<String, Object> inputs = new HashMap<>();
+                    inputs.put("model_path", modelPath);
+                    inputs.put("tile_data", inputNd);
+                    inputs.put("tile_height", tileHeight);
+                    inputs.put("tile_width", tileWidth);
+                    inputs.put("num_channels", numChannels);
+                    inputs.put("input_config", buildInputConfig(channelConfig));
+                    inputs.put("reflection_padding", reflectionPadding);
+                    if (inferenceConfig.isUseTTA()) {
+                        inputs.put("use_tta", true);
                     }
+                    if (inferenceConfig.isUseCompactArgmaxOutput()) {
+                        inputs.put("output_format", "argmax_uint8");
+                    }
+                    if (DLClassifierPreferences.isExperimentalTensorRT()) {
+                        inputs.put("use_tensorrt", true);
+                    }
+                    if (DLClassifierPreferences.isExperimentalInt8()) {
+                        inputs.put("use_int8", true);
+                    }
+
+                    Task task = appose.runTask("inference_pixel", inputs);
+
+                    int numClasses = ((Number) task.outputs.get("num_classes")).intValue();
+                    NDArray resultNd = (NDArray) task.outputs.get("probabilities");
+                    try {
+                        // Copy the result out of shared memory and hand it
+                        // straight to the caller. The copy is required because
+                        // resultNd is closed below, but it must NOT go via a
+                        // file: this runs on every tile of an interactive
+                        // overlay. Content is either (C,H,W) float32
+                        // probabilities or (H,W) uint8 argmax -- Java knows
+                        // which via inferenceConfig.
+                        ByteBuffer resultBuf = resultNd.buffer().order(ByteOrder.nativeOrder());
+                        byte[] resultBytes = new byte[resultBuf.remaining()];
+                        resultBuf.get(resultBytes);
+
+                        Map<String, ClassifierClient.TileOutput> outputs =
+                                Map.of(tileId, ClassifierClient.TileOutput.ofBytes(tileId, resultBytes));
+                        return new ClassifierClient.PixelInferenceResult(outputs, numClasses);
+                    } finally {
+                        resultNd.close();
+                    }
+                } finally {
+                    inputNd.close();
                 }
-                // Should not reach here, but satisfy compiler
-                throw lastError != null ? lastError : new IOException("Single-tile inference failed after retries");
             });
         } catch (IOException e) {
             throw e;

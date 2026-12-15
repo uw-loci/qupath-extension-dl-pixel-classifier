@@ -14,7 +14,6 @@ import org.apposed.appose.Environment;
 import org.apposed.appose.Service;
 import org.apposed.appose.Service.ResponseType;
 import org.apposed.appose.Service.Task;
-import org.apposed.appose.TaskException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import qupath.lib.common.GeneralTools;
@@ -99,7 +98,7 @@ public class ApposeService {
     private volatile boolean protocolSeparationRequested;
 
     private Environment environment;
-    private Service pythonService;
+    private volatile Service pythonService;
     private boolean initialized;
     private boolean cudaAvailable;
     private String gpuType = "cpu"; // "cuda", "mps", or "cpu"
@@ -113,8 +112,55 @@ public class ApposeService {
     private String initError;
     private Thread shutdownHook;
 
+    /** Loads a task script by name, without the {@code .py} extension. */
+    @FunctionalInterface
+    interface ScriptLoader {
+        String load(String scriptName) throws IOException;
+    }
+
+    /** Where tasks run: this service's own worker, or a test's fake one. */
+    private final ApposeTaskRunner.WorkerSource workers;
+
+    private final ScriptLoader scripts;
+
+    /** Tasks submitted through {@link #runTask} that have not returned yet. */
+    private final java.util.concurrent.atomic.AtomicInteger tasksInFlight =
+            new java.util.concurrent.atomic.AtomicInteger();
+
+    /** Extension name in the runner's log lines. */
+    private static final String TASK_LABEL = "DL classifier";
+
     private ApposeService() {
-        // Private constructor for singleton
+        this.workers = new OwnWorker();
+        this.scripts = name -> loadScript(name + ".py");
+    }
+
+    /**
+     * For tests: tasks go to {@code workers}, and every script name resolves
+     * through {@code scripts}.
+     */
+    ApposeService(ApposeTaskRunner.WorkerSource workers, ScriptLoader scripts) {
+        this.workers = workers;
+        this.scripts = scripts;
+    }
+
+    /** The service's own Python worker, replaced by {@link #restartWorker()}. */
+    private final class OwnWorker implements ApposeTaskRunner.WorkerSource {
+        @Override
+        public Service worker() throws IOException {
+            ensureInitialized();
+            return pythonService;
+        }
+
+        @Override
+        public void replaceWorker(Service stale) throws IOException {
+            synchronized (ApposeService.this) {
+                if (pythonService != stale) {
+                    return;
+                }
+                restartWorker();
+            }
+        }
     }
 
     /**
@@ -542,156 +588,77 @@ public class ApposeService {
     }
 
     /**
-     * Runs a named task script with the given inputs.
-     * <p>
-     * The script is loaded from JAR resources under
-     * {@code scripts/<scriptName>.py}. The Python worker must already
-     * be initialized via {@link #initialize()}.
+     * Runs a named task script and waits for it.
      *
      * @param scriptName script name without .py extension (e.g. "inference_pixel")
      * @param inputs     map of input values passed to the script
-     * @return the completed Task with outputs
+     * @return the completed task with outputs
      * @throws IOException if the service is not available or the task fails
+     * @see #runTask(String, Map, ApposeTaskRunner.Options)
      */
     public Task runTask(String scriptName, Map<String, Object> inputs) throws IOException {
-        ensureInitialized();
-
-        String script;
-        try {
-            script = loadScript(scriptName + ".py");
-        } catch (IOException e) {
-            throw new IOException("Failed to load task script: " + scriptName, e);
-        }
-
-        // TCCL must be set for Groovy JSON serialization (Messages.encode)
-        // and SharedMemory/NDArray operations (ShmFactory ServiceLoader).
-        ClassLoader original = Thread.currentThread().getContextClassLoader();
-        Thread.currentThread().setContextClassLoader(ApposeService.class.getClassLoader());
-        try {
-            Task task = pythonService.task(script, inputs);
-            task.listen(event -> {
-                if (event.responseType == ResponseType.CRASH) {
-                    logger.error("Appose task '{}' CRASH: {}", scriptName, task.error);
-                } else if (event.responseType == ResponseType.FAILURE) {
-                    // "thread death" is transient under high concurrency (14+ overlay
-                    // tiles requested simultaneously). QuPath re-requests the tile on
-                    // the next repaint, so this is harmless -- log at WARN, not ERROR.
-                    String error = task.error != null ? task.error : "";
-                    if (error.toLowerCase(Locale.ROOT).contains("thread death")) {
-                        logger.warn(
-                                "Appose task '{}' transient failure (will retry on repaint): {}", scriptName, error);
-                    } else {
-                        logger.error("Appose task '{}' FAILURE: {}", scriptName, error);
-                    }
-                }
-            });
-            task.waitFor();
-            return task;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IOException("Appose task '" + scriptName + "' interrupted", e);
-        } catch (TaskException e) {
-            throw new IOException("Appose task '" + scriptName + "' failed: " + e.getMessage(), e);
-        } finally {
-            Thread.currentThread().setContextClassLoader(original);
-        }
+        return runTask(scriptName, inputs, null);
     }
 
     /**
-     * Runs a task script with inputs and a custom event listener.
+     * Runs a named task script through {@link ApposeTaskRunner} and waits for
+     * it. A task that meets a stale worker before any of its Python ran is
+     * retried once on a replacement worker; any other failure is thrown.
      * <p>
-     * Use this for long-running tasks (training) where progress events
-     * need to be forwarded to the UI.
-     *
-     * @param scriptName    script name without .py extension
-     * @param inputs        input values
-     * @param eventListener listener for task events (progress, completion, etc.)
-     * @return the completed Task with outputs
-     * @throws IOException if the service is not available or the task fails
-     */
-    public Task runTaskWithListener(
-            String scriptName,
-            Map<String, Object> inputs,
-            java.util.function.Consumer<org.apposed.appose.TaskEvent> eventListener)
-            throws IOException {
-        ensureInitialized();
-
-        String script;
-        try {
-            script = loadScript(scriptName + ".py");
-        } catch (IOException e) {
-            throw new IOException("Failed to load task script: " + scriptName, e);
-        }
-
-        ClassLoader original = Thread.currentThread().getContextClassLoader();
-        Thread.currentThread().setContextClassLoader(ApposeService.class.getClassLoader());
-        try {
-            Task task = pythonService.task(script, inputs);
-            task.listen(eventListener::accept);
-            task.waitFor();
-            return task;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IOException("Appose task '" + scriptName + "' interrupted", e);
-        } catch (TaskException e) {
-            throw new IOException("Appose task '" + scriptName + "' failed: " + e.getMessage(), e);
-        } finally {
-            Thread.currentThread().setContextClassLoader(original);
-        }
-    }
-
-    /**
-     * Creates a task without waiting for it. Caller is responsible for
-     * calling {@code task.waitFor()} and handling exceptions.
-     * <p>
-     * Use this for tasks that need cancellation support (e.g. training).
+     * A canceled task is thrown as an {@link IOException} too; a caller that
+     * cancels keeps the task from {@link ApposeTaskRunner.Options#onCreated}
+     * and checks its status.
      *
      * @param scriptName script name without .py extension
-     * @param inputs     input values
-     * @return the Task (not yet started -- call {@code start()} or {@code waitFor()})
-     * @throws IOException if the service is not available
+     * @param inputs     input values; may be null
+     * @param options    listener, cancel handle and retry settings; null for the defaults
+     * @return the completed task with outputs
+     * @throws IOException if the service is not available, the script cannot
+     *                     be loaded, or the task fails or is canceled
      */
-    public Task createTask(String scriptName, Map<String, Object> inputs) throws IOException {
-        ensureInitialized();
-
+    public Task runTask(String scriptName, Map<String, Object> inputs, ApposeTaskRunner.Options options)
+            throws IOException {
         String script;
         try {
-            script = loadScript(scriptName + ".py");
+            script = scripts.load(scriptName);
         } catch (IOException e) {
             throw new IOException("Failed to load task script: " + scriptName, e);
         }
+        return runScript(scriptName, script, inputs, options);
+    }
 
-        // TCCL needed for Groovy JSON serialization when task.start() is called.
-        // Note: the caller must also ensure TCCL is set when calling task.waitFor()
-        // if the task uses NDArray (SharedMemory deserialization).
-        ClassLoader original = Thread.currentThread().getContextClassLoader();
-        Thread.currentThread().setContextClassLoader(ApposeService.class.getClassLoader());
+    private Task runScript(String taskName, String script, Map<String, Object> inputs, ApposeTaskRunner.Options options)
+            throws IOException {
+        tasksInFlight.incrementAndGet();
         try {
-            return pythonService.task(script, inputs);
+            return ApposeTaskRunner.run(TASK_LABEL, sharedWorker, taskName, script, inputs, options);
         } finally {
-            Thread.currentThread().setContextClassLoader(original);
+            tasksInFlight.decrementAndGet();
         }
     }
 
     /**
-     * Recreates ONLY the Python worker subprocess (not the pixi environment),
-     * killing any stale or zombie worker first.
-     * <p>
-     * Used to recover from an Appose "thread death": a worker that has gone
-     * idle/stale emits a FAILURE on its next task <em>before any Python runs</em>,
-     * which makes Appose's {@code Service} drop the task and then relaunch it as
-     * an unobservable zombie (every subsequent event hits "No such task"). That
-     * zombie keeps running in the worker. Killing and recreating the worker
-     * terminates the zombie so a retry can run cleanly with no duplicate GPU
-     * process.
-     * <p>
-     * The pixi environment is already built; this just spins up a fresh
-     * subprocess and re-runs {@code init_services.py} so the new worker has
-     * {@code inference_service} / {@code gpu_manager} available.
-     *
-     * @throws IOException if the environment is not built or the worker cannot
-     *                     be recreated
+     * {@link #workers}, except that a worker is not replaced while another
+     * task is still running on it: replacing it kills that task too. The
+     * runner then reports the original failure instead of retrying.
      */
+    private final ApposeTaskRunner.WorkerSource sharedWorker = new ApposeTaskRunner.WorkerSource() {
+        @Override
+        public Service worker() throws IOException {
+            return workers.worker();
+        }
+
+        @Override
+        public void replaceWorker(Service stale) throws IOException {
+            int others = tasksInFlight.get() - 1;
+            if (others > 0) {
+                throw new IOException("not retried, because " + others
+                        + " other task(s) are still running on the Python worker and replacing it would stop them");
+            }
+            workers.replaceWorker(stale);
+        }
+    };
+
     /**
      * Condenses an Appose debug message before it is logged.
      * <p>
@@ -818,6 +785,25 @@ public class ApposeService {
         return end < 0 ? "" : msg.substring(start, end);
     }
 
+    /**
+     * Recreates ONLY the Python worker subprocess (not the pixi environment),
+     * killing any stale or zombie worker first.
+     * <p>
+     * Used to recover from an Appose "thread death": a worker that has gone
+     * idle/stale emits a FAILURE on its next task <em>before any Python runs</em>,
+     * which makes Appose's {@code Service} drop the task and then relaunch it as
+     * an unobservable zombie (every subsequent event hits "No such task"). That
+     * zombie keeps running in the worker. Killing and recreating the worker
+     * terminates the zombie so a retry can run cleanly with no duplicate GPU
+     * process.
+     * <p>
+     * The pixi environment is already built; this just spins up a fresh
+     * subprocess and re-runs {@code init_services.py} so the new worker has
+     * {@code inference_service} / {@code gpu_manager} available.
+     *
+     * @throws IOException if the environment is not built or the worker cannot
+     *                     be recreated
+     */
     public synchronized void restartWorker() throws IOException {
         if (environment == null) {
             throw new IOException("Cannot restart worker: Appose environment not built");
@@ -855,49 +841,15 @@ public class ApposeService {
      * The ~tens-of-seconds training-data export can leave the worker idle long
      * enough to go stale; a stale worker emits an Appose "thread death" on its
      * first task afterward. Absorbing that here -- on a task with no data or GPU
-     * at stake -- means the subsequent real task hits a live worker. On
-     * thread-death we restart the worker and warm up once more. Best-effort:
-     * never throws, so a warm-up hiccup cannot block training (the
-     * thread-death recovery in the training path is the backstop).
+     * at stake -- means the subsequent real task hits a live worker; the runner
+     * replaces a stale worker and warms up once more. Best-effort: never
+     * throws, so a warm-up hiccup cannot block training.
      */
-    public synchronized void warmUpWorker() {
-        for (int attempt = 0; attempt < 2; attempt++) {
-            ClassLoader original = Thread.currentThread().getContextClassLoader();
-            Thread.currentThread().setContextClassLoader(ApposeService.class.getClassLoader());
-            try {
-                ensureInitialized();
-                Task t = pythonService.task("task.outputs['ok'] = 1\n");
-                t.waitFor();
-                if (t.status == Service.TaskStatus.COMPLETE) {
-                    return; // worker is responsive
-                }
-                String err = t.error == null ? "" : t.error;
-                if (err.toLowerCase(Locale.ROOT).contains("thread death") && attempt == 0) {
-                    logger.warn("Worker warm-up hit 'thread death' (stale worker); "
-                            + "restarting worker and warming up once more.");
-                    restartWorker();
-                    continue;
-                }
-                logger.warn("Worker warm-up did not complete (status={}, error={}); proceeding anyway.", t.status, err);
-                return;
-            } catch (Exception e) {
-                String msg = e.getMessage() == null ? "" : e.getMessage();
-                if (msg.toLowerCase(Locale.ROOT).contains("thread death") && attempt == 0) {
-                    logger.warn("Worker warm-up hit 'thread death' (stale worker); "
-                            + "restarting worker and warming up once more.");
-                    try {
-                        restartWorker();
-                    } catch (Exception re) {
-                        logger.warn("Worker restart during warm-up failed: {}; proceeding anyway.", re.getMessage());
-                        return;
-                    }
-                    continue;
-                }
-                logger.warn("Worker warm-up failed ({}); proceeding anyway.", msg);
-                return;
-            } finally {
-                Thread.currentThread().setContextClassLoader(original);
-            }
+    public void warmUpWorker() {
+        try {
+            runScript("warm-up", "task.outputs['ok'] = 1\n", null, null);
+        } catch (IOException e) {
+            logger.warn("Python worker warm-up failed ({}); proceeding anyway.", e.getMessage());
         }
     }
 
