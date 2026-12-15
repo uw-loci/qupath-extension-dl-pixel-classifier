@@ -13,6 +13,7 @@ import java.io.IOException;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 import org.apposed.appose.Service;
 import org.apposed.appose.Service.ResponseType;
 import org.apposed.appose.Service.Task;
@@ -46,18 +47,29 @@ import org.slf4j.LoggerFactory;
  *       doubled runtime, and files written by both.</li>
  *   <li><b>Retry only when no Python ran.</b> The first UPDATE event is the
  *       proof that the script started; a failure after it is a real failure and
- *       a rerun would repeat whatever the script already did.</li>
+ *       a rerun would repeat whatever the script already did. The runner puts
+ *       one statement in front of every script that sends an UPDATE carrying
+ *       {@link #START_MARKER}, so a script that never reports progress still
+ *       proves it started; that event is not passed to the caller's
+ *       listener.</li>
  *   <li><b>Log thread death at WARN.</b> It is expected and recovered; at ERROR
  *       every user report starts with a false alarm.</li>
  * </ol>
  *
- * <p>Locking is the caller's: hold whatever serialises your tasks around the
+ * <p>Locking is the caller's: hold whatever serializes your tasks around the
  * call, and make sure that lock is not the worker object itself, because the
  * worker is replaced mid-call.
  */
 public final class ApposeTaskRunner {
 
     private static final Logger logger = LoggerFactory.getLogger(ApposeTaskRunner.class);
+
+    /** Message of the UPDATE that the statement added by {@link #withStartMarker} sends. */
+    static final String START_MARKER = "__appose_task_started__";
+
+    private static final String MARKER_STATEMENT = "task.update(\"" + START_MARKER + "\")";
+
+    private static final Pattern FUTURE_IMPORT = Pattern.compile("(?m)^[ \\t]*from[ \\t]+__future__[ \\t]+import\\b");
 
     /** Where tasks run and how a stale worker is replaced. */
     public interface WorkerSource {
@@ -70,7 +82,7 @@ public final class ApposeTaskRunner {
 
         /**
          * Replaces {@code stale} with a fresh worker, re-running whatever
-         * initialisation the fresh one needs. Should be a no-op when another
+         * initialization the fresh one needs. Should be a no-op when another
          * thread has already replaced it.
          */
         void replaceWorker(Service stale) throws IOException;
@@ -96,7 +108,10 @@ public final class ApposeTaskRunner {
             return this;
         }
 
-        /** Receives every event of every attempt, after the runner's own bookkeeping. */
+        /**
+         * Receives every event of every attempt, after the runner's own
+         * bookkeeping, except the UPDATE that carries {@link #START_MARKER}.
+         */
         public Options listener(Consumer<TaskEvent> listener) {
             this.listener = listener;
             return this;
@@ -116,6 +131,36 @@ public final class ApposeTaskRunner {
     }
 
     private ApposeTaskRunner() {}
+
+    /**
+     * Puts the start-marker statement in front of a task script.
+     *
+     * <p>The statement shares the script's first line when that line is empty,
+     * a comment, a docstring or an import, so line numbers in tracebacks do not
+     * change; otherwise it gets a line of its own and they grow by one. A script
+     * with a {@code from __future__ import} line is returned unchanged, because
+     * nothing may precede that import.
+     *
+     * @param script the Python task script; may be null
+     * @return the script to submit
+     */
+    static String withStartMarker(String script) {
+        String body = script == null ? "" : script;
+        if (FUTURE_IMPORT.matcher(body).find()) {
+            return body;
+        }
+        int eol = body.indexOf('\n');
+        String first = eol < 0 ? body : body.substring(0, eol);
+        if (first.isEmpty()) {
+            return MARKER_STATEMENT + body;
+        }
+        boolean sameLine = first.startsWith("#")
+                || first.startsWith("\"\"\"")
+                || first.startsWith("'''")
+                || first.startsWith("import ")
+                || first.startsWith("from ");
+        return MARKER_STATEMENT + (sameLine ? "; " : "\n") + body;
+    }
 
     /**
      * Runs {@code script} on the source's worker and waits for it.
@@ -140,6 +185,7 @@ public final class ApposeTaskRunner {
             throws IOException {
         Options opts = options != null ? options : new Options();
         String what = label + " task '" + taskName + "'";
+        String submitted = withStartMarker(script);
 
         for (int attempt = 1; ; attempt++) {
             Service worker = source.worker();
@@ -150,12 +196,17 @@ public final class ApposeTaskRunner {
             ClassLoader original = Thread.currentThread().getContextClassLoader();
             Thread.currentThread().setContextClassLoader(ApposeSupport.extensionClassLoader());
             try {
-                Task task = opts.queue != null ? worker.task(script, inputs, opts.queue) : worker.task(script, inputs);
+                Task task = opts.queue != null
+                        ? worker.task(submitted, inputs, opts.queue)
+                        : worker.task(submitted, inputs);
                 final AtomicBoolean pythonStarted = new AtomicBoolean(false);
                 final int attemptNo = attempt;
                 task.listen(event -> {
                     if (event.responseType == ResponseType.UPDATE) {
                         pythonStarted.set(true);
+                        if (START_MARKER.equals(event.message)) {
+                            return;
+                        }
                     } else if (event.responseType == ResponseType.CRASH) {
                         logger.error("{} CRASH (attempt {}): {}", what, attemptNo, task.error);
                     } else if (event.responseType == ResponseType.FAILURE) {
