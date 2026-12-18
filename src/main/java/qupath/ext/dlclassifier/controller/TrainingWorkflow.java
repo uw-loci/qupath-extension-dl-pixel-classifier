@@ -45,6 +45,7 @@ import qupath.ext.dlclassifier.service.BackendFactory;
 import qupath.ext.dlclassifier.service.ClassifierBackend;
 import qupath.ext.dlclassifier.service.ClassifierClient;
 import qupath.ext.dlclassifier.service.ModelManager;
+import qupath.ext.dlclassifier.service.OpenedImages;
 import qupath.ext.dlclassifier.service.OverlayService;
 import qupath.ext.dlclassifier.ui.DialogOwner;
 import qupath.ext.dlclassifier.ui.ProgressMonitorController;
@@ -1369,16 +1370,9 @@ public class TrainingWorkflow {
             if (trainingConfig.isWholeImage()) {
                 int maxW = 0, maxH = 0;
                 if (selectedImages != null && !selectedImages.isEmpty()) {
-                    for (ProjectImageEntry<BufferedImage> entry : selectedImages) {
-                        try {
-                            ImageData<BufferedImage> entryData = entry.readImageData();
-                            maxW = Math.max(maxW, entryData.getServer().getWidth());
-                            maxH = Math.max(maxH, entryData.getServer().getHeight());
-                            entryData.getServer().close();
-                        } catch (Exception e) {
-                            logger.warn("Could not read dimensions for {}: {}", entry.getImageName(), e.getMessage());
-                        }
-                    }
+                    int[] max = maxDimensions(selectedImages);
+                    maxW = max[0];
+                    maxH = max[1];
                 } else if (imageData != null) {
                     maxW = imageData.getServer().getWidth();
                     maxH = imageData.getServer().getHeight();
@@ -2316,16 +2310,9 @@ public class TrainingWorkflow {
             if (trainingConfig.isWholeImage()) {
                 int maxW = 0, maxH = 0;
                 if (selectedImages != null && !selectedImages.isEmpty()) {
-                    for (ProjectImageEntry<BufferedImage> entry : selectedImages) {
-                        try {
-                            ImageData<BufferedImage> entryData = entry.readImageData();
-                            maxW = Math.max(maxW, entryData.getServer().getWidth());
-                            maxH = Math.max(maxH, entryData.getServer().getHeight());
-                            entryData.getServer().close();
-                        } catch (Exception e) {
-                            logger.warn("Could not read dimensions for {}: {}", entry.getImageName(), e.getMessage());
-                        }
-                    }
+                    int[] max = maxDimensions(selectedImages);
+                    maxW = max[0];
+                    maxH = max[1];
                 } else {
                     ImageData<BufferedImage> currentImageData = qupath.getImageData();
                     if (currentImageData != null) {
@@ -2782,16 +2769,9 @@ public class TrainingWorkflow {
             if (trainingConfig.isWholeImage()) {
                 int maxW = 0, maxH = 0;
                 if (selectedImages != null && !selectedImages.isEmpty()) {
-                    for (ProjectImageEntry<BufferedImage> entry : selectedImages) {
-                        try {
-                            ImageData<BufferedImage> entryData = entry.readImageData();
-                            maxW = Math.max(maxW, entryData.getServer().getWidth());
-                            maxH = Math.max(maxH, entryData.getServer().getHeight());
-                            entryData.getServer().close();
-                        } catch (Exception e) {
-                            logger.warn("Could not read dimensions for {}: {}", entry.getImageName(), e.getMessage());
-                        }
-                    }
+                    int[] max = maxDimensions(selectedImages);
+                    maxW = max[0];
+                    maxH = max[1];
                 } else {
                     ImageData<BufferedImage> currentImageData = qupath.getImageData();
                     if (currentImageData != null) {
@@ -3601,5 +3581,25 @@ public class TrainingWorkflow {
         } catch (IOException e) {
             logger.warn("Failed to clean up training temp directory: {}", tempDir, e);
         }
+    }
+
+    /**
+     * The largest width and height among some project images.
+     *
+     * @param entries the images
+     * @return {maxWidth, maxHeight} in pixels over the images that could be read
+     */
+    public static int[] maxDimensions(List<ProjectImageEntry<BufferedImage>> entries) {
+        int maxW = 0, maxH = 0;
+        for (ProjectImageEntry<BufferedImage> entry : entries) {
+            try (OpenedImages opened = new OpenedImages()) {
+                ImageData<BufferedImage> entryData = opened.read(entry);
+                maxW = Math.max(maxW, entryData.getServer().getWidth());
+                maxH = Math.max(maxH, entryData.getServer().getHeight());
+            } catch (Exception e) {
+                logger.warn("Could not read dimensions for {}: {}", entry.getImageName(), e.getMessage());
+            }
+        }
+        return new int[] {maxW, maxH};
     }
 }

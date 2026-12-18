@@ -61,7 +61,9 @@ public class ChannelSelectionPanel extends VBox {
     private final ObservableList<ChannelItem> masterAvailableList = FXCollections.observableArrayList();
     private final FilteredList<ChannelItem> filteredAvailableList = new FilteredList<>(masterAvailableList);
 
-    private ImageServer<BufferedImage> currentServer;
+    /** Bits per pixel of the image the panel was filled from, or null when there is none. */
+    private Integer currentBitsPerPixel;
+
     private int requiredChannelCount = -1; // -1 means any count is valid
 
     /**
@@ -251,14 +253,15 @@ public class ChannelSelectionPanel extends VBox {
         searchField.clear();
 
         if (imageData == null || imageData.getServer() == null) {
-            currentServer = null;
+            currentBitsPerPixel = null;
             updateSearchToolbarVisibility(0);
             updateValidity();
             return;
         }
 
-        currentServer = imageData.getServer();
-        List<ImageChannel> channels = currentServer.getMetadata().getChannels();
+        ImageServer<BufferedImage> server = imageData.getServer();
+        currentBitsPerPixel = server.getPixelType().getBitsPerPixel();
+        List<ImageChannel> channels = server.getMetadata().getChannels();
 
         for (int i = 0; i < channels.size(); i++) {
             ImageChannel channel = channels.get(i);
@@ -293,7 +296,7 @@ public class ChannelSelectionPanel extends VBox {
         List<String> names =
                 selectedList.getItems().stream().map(ChannelItem::name).collect(Collectors.toList());
 
-        int bitDepth = currentServer != null ? currentServer.getPixelType().getBitsPerPixel() : 8;
+        int bitDepth = currentBitsPerPixel != null ? currentBitsPerPixel : 8;
 
         return ChannelConfiguration.builder()
                 .selectedChannels(indices)

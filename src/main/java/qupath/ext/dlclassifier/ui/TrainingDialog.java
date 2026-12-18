@@ -5904,8 +5904,7 @@ public class TrainingDialog {
                                         data.getServer().getHeight(),
                                         rois)));
 
-                        // Close server for all images except the first
-                        // (ChannelSelectionPanel stores currentServer for lazy bit depth lookup)
+                        // The first image is kept open until the channel panel has been filled from it.
                         if (data != firstImageData) {
                             try {
                                 data.getServer().close();
@@ -5961,6 +5960,11 @@ public class TrainingDialog {
                         // Store image type for backbone compatibility check
                         lastImageIsBrightfield = isBrightfield(channelImageData);
                         checkBackboneImageCompatibility();
+                        try {
+                            channelImageData.getServer().close();
+                        } catch (Exception e) {
+                            logger.debug("Error closing image server: {}", e.getMessage());
+                        }
                     }
 
                     // Populate class list with union of all classes

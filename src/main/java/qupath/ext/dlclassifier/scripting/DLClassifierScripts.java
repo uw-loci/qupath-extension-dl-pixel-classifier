@@ -16,6 +16,8 @@ import qupath.ext.dlclassifier.preferences.DLClassifierPreferences;
 import qupath.ext.dlclassifier.service.BackendFactory;
 import qupath.ext.dlclassifier.service.ClassifierBackend;
 import qupath.ext.dlclassifier.service.ModelManager;
+import qupath.ext.dlclassifier.service.OpenedImages;
+import qupath.lib.gui.QuPathGUI;
 import qupath.lib.images.ImageData;
 import qupath.lib.objects.PathObject;
 import qupath.lib.projects.Project;
@@ -545,6 +547,7 @@ public class DLClassifierScripts {
         int total = entries.size();
 
         logger.info("Starting batch classification of {} images", total);
+        ImageData<BufferedImage> imageDataBefore = QP.getCurrentImageData();
 
         for (int i = 0; i < entries.size(); i++) {
             ProjectImageEntry<BufferedImage> entry = entries.get(i);
@@ -554,8 +557,9 @@ public class DLClassifierScripts {
                 progressHandler.accept(imageName, i);
             }
 
-            try {
-                ImageData<BufferedImage> imageData = entry.readImageData();
+            try (OpenedImages opened = new OpenedImages()) {
+                // The open image is taken from the viewer, so unsaved objects are classified and kept.
+                ImageData<BufferedImage> imageData = opened.openOrRead(QuPathGUI.getInstance(), entry);
                 var hierarchy = imageData.getHierarchy();
                 var annotations = hierarchy.getAnnotationObjects();
 
@@ -586,9 +590,15 @@ public class DLClassifierScripts {
                 processed++;
 
             } catch (Exception e) {
-                logger.error("Error processing {}: {}", imageName, e.getMessage());
+                logger.error("Error processing {}", imageName, e);
                 errors++;
             }
+        }
+        // The last image set for the batch is closed now; do not leave it as the current image.
+        if (imageDataBefore != null) {
+            QP.setBatchProjectAndImage(QP.getProject(), imageDataBefore);
+        } else {
+            QP.resetBatchProjectAndImage();
         }
 
         BatchResult result = new BatchResult(processed, skipped, errors, total);
