@@ -82,9 +82,9 @@ import qupath.lib.images.ImageData;
  * @author UW-LOCI
  * @since 0.1.0
  */
-public class SetupDLClassifier implements QuPathExtension, GitHubProject {
+public class DLClassifierExtension implements QuPathExtension, GitHubProject {
 
-    private static final Logger logger = LoggerFactory.getLogger(SetupDLClassifier.class);
+    private static final Logger logger = LoggerFactory.getLogger(DLClassifierExtension.class);
 
     // Load extension metadata
     private static final ResourceBundle res = ResourceBundle.getBundle("qupath.ext.dlclassifier.ui.strings");
@@ -136,7 +136,7 @@ public class SetupDLClassifier implements QuPathExtension, GitHubProject {
      * extension at another version instead. Unpackaged IDE/dev runs are skipped.
      */
     private void watchForInSessionUpdate(QuPathGUI qupath) {
-        String current = GeneralTools.getPackageVersion(SetupDLClassifier.class);
+        String current = GeneralTools.getPackageVersion(DLClassifierExtension.class);
         if (current == null || current.isBlank() || "dev".equals(current)) {
             return;
         }
@@ -192,7 +192,7 @@ public class SetupDLClassifier implements QuPathExtension, GitHubProject {
 
     /** @return the version packaged in {@code jar} if it holds this extension, else null */
     private static String versionOfThisExtensionIn(java.nio.file.Path jar) throws java.io.IOException {
-        String entry = SetupDLClassifier.class.getName().replace('.', '/') + ".class";
+        String entry = DLClassifierExtension.class.getName().replace('.', '/') + ".class";
         try (java.util.jar.JarFile file = new java.util.jar.JarFile(jar.toFile())) {
             if (file.getEntry(entry) == null) {
                 return null;
@@ -976,7 +976,7 @@ public class SetupDLClassifier implements QuPathExtension, GitHubProject {
         StringBuilder sb = new StringBuilder();
         sb.append("=== QuPath / Extension ===\n");
         sb.append("QuPath version: ").append(GeneralTools.getVersion()).append("\n");
-        String extVersion = GeneralTools.getPackageVersion(SetupDLClassifier.class);
+        String extVersion = GeneralTools.getPackageVersion(DLClassifierExtension.class);
         sb.append("Extension: ")
                 .append(EXTENSION_NAME)
                 .append(extVersion != null ? " v" + extVersion : "")

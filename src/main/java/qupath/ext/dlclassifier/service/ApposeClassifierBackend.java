@@ -681,7 +681,7 @@ public class ApposeClassifierBackend implements ClassifierBackend {
                 warnings.size());
 
         // Mark cancelled-with-save runs as cancelled in the TrainingResult so
-        // SetupDLClassifier shows a "cancelled, partial encoder saved" dialog
+        // DLClassifierExtension shows a "cancelled, partial encoder saved" dialog
         // instead of the celebratory completion dialog.
         boolean cancelled = "cancelled_saved".equals(status) || "cancelled".equals(status);
         return new ClassifierClient.TrainingResult(

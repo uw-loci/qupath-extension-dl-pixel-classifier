@@ -5,7 +5,7 @@
 #   python3 tools/render_workflow_map.py --check     # verify labels against the source
 #
 # Every `label` and `menu` value below is real UI text. `--check` cross-references
-# them against strings.properties, SetupDLClassifier.java, ClassifierHandler.java
+# them against strings.properties, DLClassifierExtension.java, ClassifierHandler.java
 # and InferenceConfig.java, so a renamed menu item shows up as a failed check
 # instead of a quietly wrong figure.
 

@@ -238,7 +238,7 @@ Each variant installs as a separate environment (~2-4 GB) under its own name, so
 ```
 qupath-extension-dl-pixel-classifier/
 |-- src/main/java/qupath/ext/dlclassifier/
-|   |-- SetupDLClassifier.java        # Extension entry point & menu management
+|   |-- DLClassifierExtension.java        # Extension entry point & menu management
 |   |-- DLClassifierChecks.java       # Startup validation
 |   |-- classifier/                    # Classifier type system
 |   |   |-- ClassifierHandler.java

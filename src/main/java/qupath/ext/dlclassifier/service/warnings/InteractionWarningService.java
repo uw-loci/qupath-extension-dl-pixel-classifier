@@ -106,7 +106,7 @@ public final class InteractionWarningService {
 
     /**
      * Register a watcher. Call at class-load time from a central
-     * bootstrap (e.g. {@code SetupDLClassifier.registerWarnings()}).
+     * bootstrap (e.g. {@code DLClassifierExtension.registerWarnings()}).
      */
     public static void register(InteractionWarning warning) {
         REGISTRY.put(warning.getId(), warning);

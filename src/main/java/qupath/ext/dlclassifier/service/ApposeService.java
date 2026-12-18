@@ -280,7 +280,7 @@ public class ApposeService {
 
         // Re-run the health check against the WORKER WE JUST RESTARTED.
         // Without this, lastHealthy/lastVersionWarning still describe the
-        // pre-upgrade worker: the caller in SetupDLClassifier reads
+        // pre-upgrade worker: the caller in DLClassifierExtension reads
         // isLastHealthy() immediately after this method returns, saw the stale
         // failure, and reported "Auto-rebuild completed but health check still
         // fails" on an environment that had just been fixed. The upgrade

@@ -53,7 +53,7 @@ train/inference desync.
 4. **Metadata carrier**: `ClassifierMetadata` exposes a getter, and `toMap()`
    re-emits the field so a re-saved model keeps it.
 5. **Apply-path build**: every place that builds a `ChannelConfiguration` for
-   inference (`SetupDLClassifier`, `DLClassifierScripts`, overlay/objects paths,
+   inference (`DLClassifierExtension`, `DLClassifierScripts`, overlay/objects paths,
    and the Apply dialog through `ChannelConfiguration.withNormalizationOf(metadata)`)
    sets the field from the metadata getter, never from a live UI default.
    `withNormalizationOf` rebuilds the configuration field by field, so a new field

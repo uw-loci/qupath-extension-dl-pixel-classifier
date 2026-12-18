@@ -424,7 +424,7 @@ CHECKED = {
 
 SOURCES = [
     "src/main/resources/qupath/ext/dlclassifier/ui/strings.properties",
-    "src/main/java/qupath/ext/dlclassifier/SetupDLClassifier.java",
+    "src/main/java/qupath/ext/dlclassifier/DLClassifierExtension.java",
     "src/main/java/qupath/ext/dlclassifier/classifier/ClassifierHandler.java",
     "src/main/java/qupath/ext/dlclassifier/model/InferenceConfig.java",
     "src/main/java/qupath/ext/dlclassifier/preferences/DLClassifierPreferences.java",

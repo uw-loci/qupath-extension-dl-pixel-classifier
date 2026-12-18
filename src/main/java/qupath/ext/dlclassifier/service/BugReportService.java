@@ -22,7 +22,7 @@ import java.util.Map;
 import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import qupath.ext.dlclassifier.SetupDLClassifier;
+import qupath.ext.dlclassifier.DLClassifierExtension;
 import qupath.lib.common.GeneralTools;
 
 /**
@@ -145,7 +145,7 @@ public class BugReportService {
 
     /** Extension version from the JAR manifest, or "dev" from an IDE. */
     public static String getExtensionVersion() {
-        String v = GeneralTools.getPackageVersion(SetupDLClassifier.class);
+        String v = GeneralTools.getPackageVersion(DLClassifierExtension.class);
         return v != null ? v : "dev";
     }
 

@@ -13,7 +13,7 @@ import qupath.ext.dlclassifier.service.warnings.watchers.TileOverlapSplitWatcher
  * Static startup hook that registers every
  * {@link InteractionWarning} shipped with the extension.
  * <p>
- * Called from {@code SetupDLClassifier.installExtension}. Add new
+ * Called from {@code DLClassifierExtension.installExtension}. Add new
  * watchers here as they are authored; the list stays short because
  * each watcher is a one-line register call and the watchers
  * themselves own their titles, descriptions, and check logic.

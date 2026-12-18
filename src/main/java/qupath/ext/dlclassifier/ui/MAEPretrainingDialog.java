@@ -44,7 +44,7 @@ import qupath.lib.projects.ProjectImageEntry;
  *   <li><b>Pre-extracted folder</b> -- point at a directory of unlabeled
  *       image tiles. Backwards-compatible with previous behaviour.</li>
  * </ul>
- * The caller (SetupDLClassifier) is responsible for extracting tiles in
+ * The caller (DLClassifierExtension) is responsible for extracting tiles in
  * project mode before handing the resulting {@link MAEPretrainingConfig#dataPath()}
  * to the Python backend.
  *

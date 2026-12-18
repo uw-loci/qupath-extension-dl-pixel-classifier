@@ -14,7 +14,7 @@ This file tracks the relationship between documentation screenshots and the Java
 
 | Screenshot | Java Source File(s) | Last Verified | Status |
 |------------|--------------------|---------------|--------|
-| `menu-dl-pixel-classifier.png` | `SetupDLClassifier.java` | 2026-09-09 | OK |
+| `menu-dl-pixel-classifier.png` | `DLClassifierExtension.java` | 2026-09-09 | OK |
 | `workflow-map.png` | drawn from `workflow-map.spec` -- not a screenshot, so this check skips it; `tools/render_workflow_map.py --check` verifies its labels instead, in CI | 2026-10-16 | OK |
 | `train-dialog-configure-classifier.png` | `ui/TrainingDialog.java` | 2026-11-06 | OK (rendered by `harness/DlTrainingDialogShotScenario.java`; the scenario hides the checkpoint-recovery banner, which reports this machine's runs) |
 | `hud-walkthrough-01-at-rest.png` | `ui/hud/TrainingHudView.java` | 2026-10-20 | OK (rendered by `harness/TrainingHudWalkthroughScenario.java` on the workshop's brightfield tiles; re-render rather than re-capture) |

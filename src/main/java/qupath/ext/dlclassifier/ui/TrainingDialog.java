@@ -31,7 +31,7 @@ import javafx.stage.Window;
 import javafx.util.Duration;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import qupath.ext.dlclassifier.SetupDLClassifier;
+import qupath.ext.dlclassifier.DLClassifierExtension;
 import qupath.ext.dlclassifier.classifier.ClassifierHandler;
 import qupath.ext.dlclassifier.classifier.ClassifierRegistry;
 import qupath.ext.dlclassifier.classifier.handlers.UNetHandler;
@@ -830,7 +830,7 @@ public class TrainingDialog {
                     recoverButton,
                     "Save the best model this interrupted run reached as a\n" + "classifier in this project.");
             recoverButton.setOnAction(e -> {
-                SetupDLClassifier.recoverFromCheckpoint(QuPathGUI.getInstance(), orphan.file());
+                DLClassifierExtension.recoverFromCheckpoint(QuPathGUI.getInstance(), orphan.file());
                 // Recovery runs on a background thread; optimistically remove
                 // the row so the user sees feedback. The file itself is deleted
                 // by the recovery code once it succeeds.

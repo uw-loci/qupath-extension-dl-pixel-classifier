@@ -25,7 +25,7 @@ import org.slf4j.LoggerFactory;
  * via _cleanup_best_in_progress on the Python side. Files that remain in
  * the registry belong to runs that died without a chance to clean up.
  * <p>
- * Used by the project-open toast in SetupDLClassifier and the banner in
+ * Used by the project-open toast in DLClassifierExtension and the banner in
  * TrainingDialog to surface recovery options to the user.
  */
 public final class CheckpointScanner {
