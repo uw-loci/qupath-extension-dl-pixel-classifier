@@ -135,69 +135,6 @@ public class OutputGenerator {
     }
 
     /**
-     * Creates a classification overlay image.
-     *
-     * @param predictions probability map [height][width][numClasses]
-     * @return overlay image
-     */
-    public BufferedImage createOverlay(float[][][] predictions) {
-        int height = predictions.length;
-        int width = predictions[0].length;
-        int numClasses = predictions[0][0].length;
-
-        BufferedImage overlay = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
-
-        // Get class colors
-        List<ClassifierMetadata.ClassInfo> classes = metadata.getClasses();
-
-        for (int y = 0; y < height; y++) {
-            for (int x = 0; x < width; x++) {
-                // Find winning class
-                int maxClass = 0;
-                float maxProb = predictions[y][x][0];
-                for (int c = 1; c < numClasses; c++) {
-                    if (predictions[y][x][c] > maxProb) {
-                        maxProb = predictions[y][x][c];
-                        maxClass = c;
-                    }
-                }
-
-                // Get color for class
-                int rgb;
-                if (maxClass < classes.size()) {
-                    rgb = parseColor(classes.get(maxClass).color());
-                } else {
-                    rgb = 0xFF808080; // Gray default
-                }
-
-                // Apply alpha based on confidence
-                int alpha = (int) (maxProb * 128); // Semi-transparent
-                int argb = (alpha << 24) | (rgb & 0x00FFFFFF);
-                overlay.setRGB(x, y, argb);
-            }
-        }
-
-        return overlay;
-    }
-
-    /**
-     * Parses a hex color string to RGB.
-     */
-    private int parseColor(String colorStr) {
-        if (colorStr == null || colorStr.isEmpty()) {
-            return 0xFF808080;
-        }
-        try {
-            if (colorStr.startsWith("#")) {
-                colorStr = colorStr.substring(1);
-            }
-            return Integer.parseInt(colorStr, 16) | 0xFF000000;
-        } catch (NumberFormatException e) {
-            return 0xFF808080;
-        }
-    }
-
-    /**
      * Writes class measurements to an annotation from pixel counts of the classified map
      * (see {@link ClassPixelCounter}): for each class, its area and its share of the
      * classified pixels inside the annotation, plus the pixel total.
@@ -239,40 +176,6 @@ public class OutputGenerator {
                 total,
                 downsample,
                 metadata.getName());
-    }
-
-    /**
-     * Creates detection objects from multiple tile classification results.
-     *
-     * @param tileResults list of probability maps for each tile
-     * @param tileSpecs   list of tile specifications
-     * @param parentROI   the parent region for filtering
-     * @return list of created detection objects
-     */
-    public List<PathObject> createDetectionObjects(
-            List<float[][][]> tileResults, List<TileProcessor.TileSpec> tileSpecs, ROI parentROI) {
-        List<PathObject> allDetections = new ArrayList<>();
-
-        if (tileResults.size() != tileSpecs.size()) {
-            logger.error("Mismatch between tile results ({}) and specs ({})", tileResults.size(), tileSpecs.size());
-            return allDetections;
-        }
-
-        for (int i = 0; i < tileResults.size(); i++) {
-            float[][][] predictions = tileResults.get(i);
-            TileProcessor.TileSpec spec = tileSpecs.get(i);
-
-            List<PathObject> detections = createObjects(predictions, spec.x(), spec.y());
-            allDetections.addAll(detections);
-        }
-
-        // Filter and clip objects to the parent ROI using geometric intersection
-        if (parentROI != null) {
-            allDetections = clipObjectsToParent(allDetections, parentROI);
-        }
-
-        logger.info("Created {} detection objects from {} tiles", allDetections.size(), tileResults.size());
-        return allDetections;
     }
 
     /**
@@ -381,66 +284,6 @@ public class OutputGenerator {
 
         logger.info("Created {} objects from merged classification map", objects.size());
         return objects;
-    }
-
-    /**
-     * Creates objects from merged tiles using TileProcessor's complete merge.
-     * <p>
-     * This is the preferred method for OBJECTS output as it correctly handles
-     * objects spanning tile boundaries.
-     *
-     * @param tileProcessor tile processor to use for merging
-     * @param tileResults   probability maps for each tile
-     * @param tileSpecs     tile specifications
-     * @param parentROI     parent region for coordinate offset and filtering
-     * @param numClasses    number of classification classes
-     * @param objectType    type of PathObject to create
-     * @return list of created PathObjects
-     */
-    public List<PathObject> createObjectsFromTiles(
-            TileProcessor tileProcessor,
-            List<float[][][]> tileResults,
-            List<TileProcessor.TileSpec> tileSpecs,
-            ROI parentROI,
-            int numClasses,
-            OutputObjectType objectType) {
-        if (tileResults.isEmpty() || tileSpecs.isEmpty()) {
-            logger.warn("No tile results to process for object creation");
-            return Collections.emptyList();
-        }
-
-        int regionX = (int) parentROI.getBoundsX();
-        int regionY = (int) parentROI.getBoundsY();
-        int regionWidth = (int) parentROI.getBoundsWidth();
-        int regionHeight = (int) parentROI.getBoundsHeight();
-
-        // Use edge-aware merging to get complete merged result
-        TileProcessor.MergedResult merged = tileProcessor.mergeTileResultsWithEdgeHandling(
-                tileSpecs, tileResults, regionX, regionY, regionWidth, regionHeight, numClasses);
-
-        // Apply probability smoothing to match overlay quality.
-        // The overlay smooths each tile's probabilities before argmax;
-        // here we smooth the merged map which is even better (crosses
-        // tile boundaries). Uses the same sigma as the overlay.
-        double sigma = config.getOverlaySmoothingSigma();
-        int[][] classMap;
-        if (sigma > 0) {
-            float[][][] smoothed =
-                    gaussianSmoothProbabilities(merged.probabilityMap(), regionWidth, regionHeight, sigma);
-            classMap = computeArgmax(smoothed, regionWidth, regionHeight, numClasses);
-        } else {
-            classMap = merged.classificationMap();
-        }
-
-        // Create objects from the classification map using ContourTracing
-        List<PathObject> objects = createObjectsFromMergedMap(classMap, regionX, regionY, objectType);
-
-        // Clip objects to the parent ROI using geometric intersection
-        if (parentROI != null) {
-            objects = clipObjectsToParent(objects, parentROI);
-        }
-
-        return new ArrayList<>(objects);
     }
 
     // ==================== ContourTracing Integration ====================
@@ -818,42 +661,6 @@ public class OutputGenerator {
     private static final int PARALLEL_THRESHOLD = 128;
 
     /**
-     * Merges a list of ROIs into a single unified ROI using hierarchical
-     * batched union. For large lists (>{@value PARALLEL_THRESHOLD} ROIs),
-     * processing is parallelized using a ForkJoinPool.
-     * <p>
-     * This is useful for combining adjacent or overlapping detection ROIs
-     * into a single annotation region.
-     *
-     * @param rois the ROIs to merge
-     * @return the merged ROI, or {@code null} if the list is null or empty
-     */
-    public static ROI mergeGeometries(List<ROI> rois) {
-        if (rois == null || rois.isEmpty()) return null;
-        if (rois.size() == 1) return rois.get(0);
-
-        ImagePlane plane = rois.get(0).getImagePlane();
-        List<Geometry> geometries = rois.stream()
-                .map(GeometryTools::roiToGeometry)
-                .filter(Objects::nonNull)
-                .toList();
-
-        if (geometries.isEmpty()) return null;
-        if (geometries.size() == 1) {
-            return GeometryTools.geometryToROI(geometries.get(0), plane);
-        }
-
-        Geometry merged;
-        if (geometries.size() > PARALLEL_THRESHOLD) {
-            merged = ForkJoinPool.commonPool().invoke(new GeometryUnionTask(geometries, 0, geometries.size()));
-        } else {
-            merged = mergeGeometriesBatched(geometries, UNION_BATCH_SIZE, false);
-        }
-
-        return merged != null ? GeometryTools.geometryToROI(merged, plane) : null;
-    }
-
-    /**
      * Merges JTS Geometry objects using hierarchical batched union.
      * <p>
      * In each round, geometries are grouped into batches of {@code batchSize},
@@ -987,26 +794,5 @@ public class OutputGenerator {
         }
 
         return result;
-    }
-
-    /**
-     * Computes argmax classification from a probability map.
-     */
-    private static int[][] computeArgmax(float[][][] probMap, int width, int height, int numClasses) {
-        int[][] classMap = new int[height][width];
-        for (int y = 0; y < height; y++) {
-            for (int x = 0; x < width; x++) {
-                int maxClass = 0;
-                float maxProb = probMap[y][x][0];
-                for (int c = 1; c < numClasses; c++) {
-                    if (probMap[y][x][c] > maxProb) {
-                        maxProb = probMap[y][x][c];
-                        maxClass = c;
-                    }
-                }
-                classMap[y][x] = maxClass;
-            }
-        }
-        return classMap;
     }
 }

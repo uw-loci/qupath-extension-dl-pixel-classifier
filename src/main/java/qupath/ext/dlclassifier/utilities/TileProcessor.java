@@ -426,51 +426,6 @@ public class TileProcessor {
     public record MergedResult(float[][][] probabilityMap, int[][] classificationMap) {}
 
     /**
-     * Merges overlapping tile results into complete probability and classification maps.
-     * <p>
-     * This method performs both operations in a single pass for efficiency:
-     * <ol>
-     *   <li>Merges probabilities with weighted blending</li>
-     *   <li>Computes argmax classification from merged probabilities</li>
-     * </ol>
-     * <p>
-     * The classification map is computed AFTER merging, ensuring that objects
-     * spanning tile boundaries are handled correctly (since probabilities are
-     * blended first, then classified).
-     *
-     * @param tiles        tile specifications
-     * @param tileResults  classification results per tile (numClasses per pixel)
-     * @param outputWidth  output width
-     * @param outputHeight output height
-     * @param numClasses   number of classification classes
-     * @return MergedResult containing both probability map and classification map
-     */
-    public MergedResult mergeTileResultsComplete(
-            List<TileSpec> tiles, List<float[][][]> tileResults, int outputWidth, int outputHeight, int numClasses) {
-        // Merge probabilities first
-        float[][][] probMap = mergeTileResults(tiles, tileResults, outputWidth, outputHeight, numClasses);
-
-        // Compute argmax classification from merged probabilities
-        int[][] classMap = new int[outputHeight][outputWidth];
-
-        for (int y = 0; y < outputHeight; y++) {
-            for (int x = 0; x < outputWidth; x++) {
-                int maxClass = 0;
-                float maxProb = probMap[y][x][0];
-                for (int c = 1; c < numClasses; c++) {
-                    if (probMap[y][x][c] > maxProb) {
-                        maxProb = probMap[y][x][c];
-                        maxClass = c;
-                    }
-                }
-                classMap[y][x] = maxClass;
-            }
-        }
-
-        return new MergedResult(probMap, classMap);
-    }
-
-    /**
      * Merges tile results considering edge tile valid regions.
      * <p>
      * This variant uses the valid region information from TileSpec to properly

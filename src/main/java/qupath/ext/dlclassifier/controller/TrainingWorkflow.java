@@ -2173,35 +2173,6 @@ public class TrainingWorkflow {
     }
 
     /**
-     * Executes the training process.
-     *
-     * @param handler       the classifier handler
-     * @param trainingConfig training configuration
-     * @param channelConfig channel configuration
-     * @param classNames    list of class names
-     * @deprecated Use {@link #trainClassifierWithProgress} instead
-     */
-    @Deprecated
-    public void trainClassifier(
-            ClassifierHandler handler,
-            TrainingConfig trainingConfig,
-            ChannelConfiguration channelConfig,
-            List<String> classNames) {
-        trainClassifierWithProgress(
-                "Untitled",
-                "",
-                handler,
-                trainingConfig,
-                channelConfig,
-                classNames,
-                null,
-                null,
-                null,
-                Collections.emptySet(),
-                Collections.emptySet());
-    }
-
-    /**
      * Handles the resume flow after training has been paused.
      * <p>
      * This method runs on a background thread and uses Platform.runLater

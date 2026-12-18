@@ -459,18 +459,6 @@ public class OverlayService {
     }
 
     /**
-     * Refreshes all viewers to update overlay display.
-     */
-    public void refreshViewers() {
-        QuPathGUI qupath = QuPathGUI.getInstance();
-        if (qupath != null) {
-            for (QuPathViewer viewer : qupath.getAllViewers()) {
-                viewer.repaint();
-            }
-        }
-    }
-
-    /**
      * Recreates the overlay to force fresh tile requests with full blending.
      * <p>
      * After the initial tile batch, the classifier's probability cache is populated

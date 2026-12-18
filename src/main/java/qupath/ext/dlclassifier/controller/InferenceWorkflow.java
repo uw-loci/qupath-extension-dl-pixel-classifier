@@ -1142,45 +1142,6 @@ public class InferenceWorkflow {
     }
 
     /**
-     * Processes a single region.
-     * @deprecated Use {@link #runInferenceWithProgress} instead
-     */
-    @Deprecated
-    private void processRegion(
-            ROI region,
-            TileProcessor tileProcessor,
-            ClassifierBackend backend,
-            ClassifierMetadata metadata,
-            ChannelConfiguration channelConfig,
-            InferenceConfig inferenceConfig,
-            ImageServer<BufferedImage> server)
-            throws IOException {
-        // Generate tiles
-        List<TileProcessor.TileSpec> tileSpecs = tileProcessor.generateTiles(region, server);
-        logger.info("Generated {} tiles for region", tileSpecs.size());
-
-        // Process in batches
-        int batchSize = tileProcessor.getMaxTilesInMemory();
-
-        for (int i = 0; i < tileSpecs.size(); i += batchSize) {
-            int end = Math.min(i + batchSize, tileSpecs.size());
-            List<TileProcessor.TileSpec> batch = tileSpecs.subList(i, end);
-
-            // Read and encode tiles
-            List<ClassifierClient.TileData> tileDataList = new ArrayList<>();
-            for (TileProcessor.TileSpec spec : batch) {
-                BufferedImage tileImage = tileProcessor.readTile(spec, server);
-                String encoded = TileEncoder.encodeTileBase64Png(tileImage);
-                tileDataList.add(
-                        new ClassifierClient.TileData(String.valueOf(spec.index()), encoded, spec.x(), spec.y()));
-            }
-
-            // Run inference
-            backend.runInference(metadata.getId(), tileDataList, channelConfig, inferenceConfig);
-        }
-    }
-
-    /**
      * Pre-prepared batch containing both raw binary and base64-encoded tile data.
      *
      * @param rawBytes     concatenated tile pixels (uint8 or float32 depending on dtype)

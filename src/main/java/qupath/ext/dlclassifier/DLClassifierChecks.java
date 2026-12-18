@@ -3,7 +3,6 @@ package qupath.ext.dlclassifier;
 import javafx.application.Platform;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import qupath.ext.dlclassifier.preferences.DLClassifierPreferences;
 import qupath.ext.dlclassifier.service.ApposeClassifierBackend;
 import qupath.ext.dlclassifier.service.BackendFactory;
 import qupath.ext.dlclassifier.service.ClassifierBackend;
@@ -54,50 +53,6 @@ public final class DLClassifierChecks {
             logger.debug("Backend health check exception: {}", e.getMessage());
             return false;
         }
-    }
-
-    /**
-     * Validates that required configuration is present for training.
-     *
-     * @return true if configuration is valid for training
-     */
-    public static boolean validateTrainingConfig() {
-        // Check server availability
-        if (!checkServerHealth()) {
-            logger.error("Training validation failed: server not available");
-            return false;
-        }
-
-        // Check tile size is reasonable
-        int tileSize = DLClassifierPreferences.getTileSize();
-        if (tileSize < 64 || tileSize > 2048) {
-            logger.error("Training validation failed: tile size {} is outside valid range [64, 2048]", tileSize);
-            return false;
-        }
-
-        // Check overlap is valid
-        int overlap = DLClassifierPreferences.getTileOverlap();
-        if (overlap < 0 || overlap >= tileSize / 2) {
-            logger.error("Training validation failed: overlap {} is invalid for tile size {}", overlap, tileSize);
-            return false;
-        }
-
-        return true;
-    }
-
-    /**
-     * Validates that required configuration is present for inference.
-     *
-     * @return true if configuration is valid for inference
-     */
-    public static boolean validateInferenceConfig() {
-        // Check server availability
-        if (!checkServerHealth()) {
-            logger.error("Inference validation failed: server not available");
-            return false;
-        }
-
-        return true;
     }
 
     /**
