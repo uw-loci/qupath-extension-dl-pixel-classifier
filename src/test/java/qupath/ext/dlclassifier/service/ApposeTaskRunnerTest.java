@@ -254,6 +254,24 @@ class ApposeTaskRunnerTest {
     }
 
     @Test
+    void aCanceledTaskThrowsCanceledNotAFailure() {
+        List<Task> created = new ArrayList<>();
+        ApposeTaskRunner.Options options = new ApposeTaskRunner.Options()
+                .onCreated(created::add)
+                .listener(event -> {
+                    if (event.responseType == ResponseType.UPDATE) {
+                        created.get(0).cancel();
+                    }
+                });
+        ApposeTaskRunner.CanceledException e =
+                assertThrows(ApposeTaskRunner.CanceledException.class, () -> run("wait-cancel", options));
+        assertTrue(e.getMessage().contains("was canceled"), e.getMessage());
+        assertFalse(e.getMessage().contains("failed"), e.getMessage());
+        assertEquals(TaskStatus.CANCELED, created.get(0).status);
+        assertEquals(0, workers.replacements);
+    }
+
+    @Test
     void anOrdinaryFailureIsNotRetried() {
         IOException e = assertThrows(IOException.class, () -> run("fail", null));
         assertTrue(e.getMessage().contains("boom"), e.getMessage());
