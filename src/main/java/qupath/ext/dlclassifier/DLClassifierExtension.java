@@ -31,6 +31,7 @@ import qupath.ext.dlclassifier.controller.DLClassifierController;
 import qupath.ext.dlclassifier.model.ChannelConfiguration;
 import qupath.ext.dlclassifier.model.ClassifierMetadata;
 import qupath.ext.dlclassifier.model.ComputeVariant;
+import qupath.ext.dlclassifier.model.JobOutcome;
 import qupath.ext.dlclassifier.preferences.DLClassifierPreferences;
 import qupath.ext.dlclassifier.service.ApposeClassifierBackend;
 import qupath.ext.dlclassifier.service.ApposeEnvLocation;
@@ -44,6 +45,7 @@ import qupath.ext.dlclassifier.service.OverlayService;
 import qupath.ext.dlclassifier.service.SessionLogBuffer;
 import qupath.ext.dlclassifier.service.warnings.InteractionWarningRegistration;
 import qupath.ext.dlclassifier.ui.AdaBNDialog;
+import qupath.ext.dlclassifier.ui.BackgroundJob;
 import qupath.ext.dlclassifier.ui.BugReportDialog;
 import qupath.ext.dlclassifier.ui.DialogOwner;
 import qupath.ext.dlclassifier.ui.MAEPretrainingDialog;
@@ -1775,18 +1777,34 @@ public class DLClassifierExtension implements QuPathExtension, GitHubProject {
             return;
         }
 
-        ApposeService.getInstance().detachEnvironment();
-
-        DLClassifierPreferences.setEnvVariant(target.name());
+        // Detaching stops the worker, which can wait 5 s behind the service's lock: off the
+        // JavaFX thread. The preference changes only once the old environment is let go.
         environmentReady.set(false);
         serverAvailable = false;
-        logger.info(
-                "Compute variant switched from {} to {} ({}); the {} environment is kept",
-                current.name(),
-                target.name(),
-                targetBuilt ? "already built, reusing it" : "to be downloaded",
-                current.name());
-        showSetupDialog(qupath, target);
+        BackgroundJob.start(
+                "DLClassifier-SwitchVariant",
+                logger,
+                () -> {
+                    ApposeService.getInstance().detachEnvironment();
+                    return JobOutcome.ok();
+                },
+                ended -> {
+                    if (!ended.isOk()) {
+                        UserErrors.notify(
+                                logger,
+                                EXTENSION_NAME,
+                                "Could not stop the Python service to switch environments: " + ended.reason());
+                        return;
+                    }
+                    DLClassifierPreferences.setEnvVariant(target.name());
+                    logger.info(
+                            "Compute variant switched from {} to {} ({}); the {} environment is kept",
+                            current.name(),
+                            target.name(),
+                            targetBuilt ? "already built, reusing it" : "to be downloaded",
+                            current.name());
+                    showSetupDialog(qupath, target);
+                });
     }
 
     /**
@@ -1828,20 +1846,26 @@ public class DLClassifierExtension implements QuPathExtension, GitHubProject {
             return;
         }
 
-        // Shut down the running service and delete the environment
-        try {
-            ApposeService.getInstance().shutdown();
-            ApposeService.getInstance().deleteEnvironment();
-        } catch (Exception e) {
-            logger.error("Failed to delete environment", e);
-            UserErrors.notify(logger, EXTENSION_NAME, "Failed to delete environment: " + e.getMessage());
-            return;
-        }
-
-        // Update state and show setup dialog
+        // Stopping the worker can wait 5 s and the delete removes a multi-GB tree, both behind
+        // the service's lock: off the JavaFX thread.
         environmentReady.set(false);
         serverAvailable = false;
-        showSetupDialog(qupath);
+        Dialogs.showInfoNotification(EXTENSION_NAME, "Removing the Python environment...");
+        BackgroundJob.start(
+                "DLClassifier-RebuildEnv",
+                logger,
+                () -> {
+                    ApposeService.getInstance().shutdown();
+                    ApposeService.getInstance().deleteEnvironment();
+                    return JobOutcome.ok();
+                },
+                ended -> {
+                    if (!ended.isOk()) {
+                        UserErrors.notify(logger, EXTENSION_NAME, "Failed to delete environment: " + ended.reason());
+                        return;
+                    }
+                    showSetupDialog(qupath);
+                });
     }
 
     /**
