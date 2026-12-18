@@ -70,7 +70,7 @@ public final class TissueDetectionUtility {
         /** Downsample factor used when reading the macro view. */
         public double downsample = 16.0;
         /** Gaussian blur sigma in microns. {@code 0} disables blur. */
-        public double sigmaMicrons = 5.0;
+        public double sigmaUm = 5.0;
         /** Threshold method. */
         public ThresholdMethod method = ThresholdMethod.OTSU;
         /** Fixed grayscale threshold (0-255), used only when {@link #method} is {@link ThresholdMethod#FIXED}. */
@@ -84,7 +84,7 @@ public final class TissueDetectionUtility {
         /** See {@link #otsuMin}. */
         public int otsuMax = 220;
         /** Discard connected components smaller than this in microns^2. */
-        public double minAreaMicronsSq = 100_000.0; // about 0.1 mm^2
+        public double minAreaUm2 = 100_000.0; // about 0.1 mm^2
         /** Remove any pre-existing "Tissue"-classed annotations on each image before adding new ones. */
         public boolean replaceExisting = true;
     }
@@ -187,9 +187,9 @@ public final class TissueDetectionUtility {
             PixelCalibration cal = server.getPixelCalibration();
             double mppFull = cal != null ? cal.getAveragedPixelSizeMicrons() : Double.NaN;
             double sigmaPx = 0.0;
-            if (params.sigmaMicrons > 0 && Double.isFinite(mppFull) && mppFull > 0) {
+            if (params.sigmaUm > 0 && Double.isFinite(mppFull) && mppFull > 0) {
                 double mppThumb = mppFull * downsample;
-                sigmaPx = params.sigmaMicrons / mppThumb;
+                sigmaPx = params.sigmaUm / mppThumb;
             }
             if (sigmaPx >= 0.5) {
                 gaussianBlurSeparable(gray, w, h, sigmaPx);
@@ -243,18 +243,18 @@ public final class TissueDetectionUtility {
             double minPxSqAtThumb = 0;
             if (Double.isFinite(mppFull) && mppFull > 0) {
                 double mppThumb = mppFull * downsample;
-                minPxSqAtThumb = params.minAreaMicronsSq / (mppThumb * mppThumb);
+                minPxSqAtThumb = params.minAreaUm2 / (mppThumb * mppThumb);
             }
             // Component areas are in full-resolution pixel units (because the ROI
             // was scaled by ContourTracing).  Convert min area to full-res pixels.
             double minPxSqFull;
             if (Double.isFinite(mppFull) && mppFull > 0) {
-                minPxSqFull = params.minAreaMicronsSq / (mppFull * mppFull);
+                minPxSqFull = params.minAreaUm2 / (mppFull * mppFull);
             } else {
                 // No calibration available -- fall back to a size in thumbnail
-                // pixels scaled up by downsample^2. Treat minAreaMicronsSq as
+                // pixels scaled up by downsample^2. Treat minAreaUm2 as
                 // a raw pixel count in that case (not ideal; documented).
-                minPxSqFull = params.minAreaMicronsSq;
+                minPxSqFull = params.minAreaUm2;
             }
 
             List<PathObject> newAnnotations = new ArrayList<>();
@@ -267,7 +267,7 @@ public final class TissueDetectionUtility {
                 logger.info(
                         "Tissue detected on '{}' but all components below minimum area ({} um^2)",
                         entry.getImageName(),
-                        params.minAreaMicronsSq);
+                        params.minAreaUm2);
                 return 0;
             }
 

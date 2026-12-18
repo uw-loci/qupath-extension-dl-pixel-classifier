@@ -54,7 +54,7 @@ public class OutputGenerator {
     private final ImageData<BufferedImage> imageData;
     private final ClassifierMetadata metadata;
     private final InferenceConfig config;
-    private final double pixelSizeMicrons;
+    private final double pixelSizeUm;
 
     /**
      * Creates a new output generator.
@@ -67,8 +67,8 @@ public class OutputGenerator {
         this.imageData = imageData;
         this.metadata = metadata;
         this.config = config;
-        this.pixelSizeMicrons = pixelSizeOrNaN(imageData.getServer().getPixelCalibration());
-        if (Double.isNaN(pixelSizeMicrons)) {
+        this.pixelSizeUm = pixelSizeOrNaN(imageData.getServer().getPixelCalibration());
+        if (Double.isNaN(pixelSizeUm)) {
             logger.warn(
                     "'{}' has no pixel size: areas in um^2 are not written, and object settings given in um"
                             + " (minimum and maximum size, hole filling, smoothing) are not applied",
@@ -158,8 +158,8 @@ public class OutputGenerator {
         for (long c : counts) {
             total += c;
         }
-        boolean hasPixelSize = !Double.isNaN(pixelSizeMicrons);
-        double pixelArea = (pixelSizeMicrons * downsample) * (pixelSizeMicrons * downsample);
+        boolean hasPixelSize = !Double.isNaN(pixelSizeUm);
+        double pixelArea = (pixelSizeUm * downsample) * (pixelSizeUm * downsample);
         var ml = parent.getMeasurementList();
         for (int c = 0; c < numClasses; c++) {
             long n = c < counts.length ? counts[c] : 0;
@@ -327,7 +327,7 @@ public class OutputGenerator {
             return objects;
         }
 
-        double maxObjectSizeMicrons = config.getMaxObjectSizeMicrons();
+        double maxObjectSizeUm2 = config.getMaxObjectSizeMicrons();
 
         // Split multi-geometries into individual objects
         for (int i = 0; i < geometry.getNumGeometries(); i++) {
@@ -339,10 +339,10 @@ public class OutputGenerator {
             if (part == null || part.isEmpty()) continue;
 
             // Check minimum size
-            double areaMicrons = part.getArea() * pixelSizeMicrons * pixelSizeMicrons;
-            if (areaMicrons < config.getMinObjectSizeMicrons()) continue;
+            double areaUm2 = part.getArea() * pixelSizeUm * pixelSizeUm;
+            if (areaUm2 < config.getMinObjectSizeMicrons()) continue;
             // Check maximum size (0 = no limit); drops mis-merged sheets
-            if (maxObjectSizeMicrons > 0 && areaMicrons > maxObjectSizeMicrons) continue;
+            if (maxObjectSizeUm2 > 0 && areaUm2 > maxObjectSizeUm2) continue;
 
             // Convert to ROI
             ROI roi = GeometryTools.geometryToROI(part, ImagePlane.getDefaultPlane());
@@ -356,7 +356,7 @@ public class OutputGenerator {
             }
 
             // Add area measurements
-            pathObject.getMeasurementList().put("Area (um^2)", areaMicrons);
+            pathObject.getMeasurementList().put("Area (um^2)", areaUm2);
             pathObject.getMeasurementList().put("Area (pixels)", part.getArea());
             if (config.isAddShapeMeasurements()) {
                 addShapeMeasurements(pathObject, part);
@@ -531,10 +531,10 @@ public class OutputGenerator {
                 if (intersection.isEmpty()) continue;
 
                 // Check size after clipping (min, and max when set)
-                double areaMicrons = intersection.getArea() * pixelSizeMicrons * pixelSizeMicrons;
-                if (areaMicrons < config.getMinObjectSizeMicrons()) continue;
-                double maxObjectSizeMicrons = config.getMaxObjectSizeMicrons();
-                if (maxObjectSizeMicrons > 0 && areaMicrons > maxObjectSizeMicrons) continue;
+                double areaUm2 = intersection.getArea() * pixelSizeUm * pixelSizeUm;
+                if (areaUm2 < config.getMinObjectSizeMicrons()) continue;
+                double maxObjectSizeUm2 = config.getMaxObjectSizeMicrons();
+                if (maxObjectSizeUm2 > 0 && areaUm2 > maxObjectSizeUm2) continue;
 
                 ROI clippedROI = GeometryTools.geometryToROI(intersection, ImagePlane.getDefaultPlane());
 
@@ -547,7 +547,7 @@ public class OutputGenerator {
                 }
 
                 // Copy measurements
-                clippedObj.getMeasurementList().put("Area (um^2)", areaMicrons);
+                clippedObj.getMeasurementList().put("Area (um^2)", areaUm2);
                 clippedObj.getMeasurementList().put("Area (pixels)", intersection.getArea());
                 // Recompute shape measurements on the clipped geometry so boundary
                 // objects keep them (they were dropped by the recreate above).
@@ -573,17 +573,17 @@ public class OutputGenerator {
         if (geometry == null || geometry.isEmpty()) return geometry;
 
         // Hole filling: remove interior rings smaller than threshold
-        double holeFillingMicrons = config.getHoleFillingMicrons();
-        boolean hasPixelSize = !Double.isNaN(pixelSizeMicrons);
-        if (hasPixelSize && holeFillingMicrons > 0) {
-            double holeAreaPixels = holeFillingMicrons / (pixelSizeMicrons * pixelSizeMicrons);
+        double holeFillingUm2 = config.getHoleFillingMicrons();
+        boolean hasPixelSize = !Double.isNaN(pixelSizeUm);
+        if (hasPixelSize && holeFillingUm2 > 0) {
+            double holeAreaPixels = holeFillingUm2 / (pixelSizeUm * pixelSizeUm);
             geometry = removeSmallHoles(geometry, holeAreaPixels);
         }
 
         // Boundary smoothing via topology-preserving simplification
-        double smoothingMicrons = config.getBoundarySmoothing();
-        if (hasPixelSize && smoothingMicrons > 0) {
-            double tolerancePixels = smoothingMicrons / pixelSizeMicrons;
+        double smoothingUm = config.getBoundarySmoothing();
+        if (hasPixelSize && smoothingUm > 0) {
+            double tolerancePixels = smoothingUm / pixelSizeUm;
             geometry = TopologyPreservingSimplifier.simplify(geometry, tolerancePixels);
         }
 

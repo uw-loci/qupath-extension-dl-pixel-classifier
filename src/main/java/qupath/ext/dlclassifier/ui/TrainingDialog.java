@@ -416,7 +416,7 @@ public class TrainingDialog {
         // Spatial info labels
         private Label resolutionInfoLabel;
         private Label contextInfoLabel;
-        private double nativePixelSizeMicrons = Double.NaN;
+        private double nativePixelSizeUm = Double.NaN;
 
         // Mini viewer preview (nullable, set when preview window is open)
         private MiniViewers.MiniViewerManager previewManager;
@@ -3486,7 +3486,7 @@ public class TrainingDialog {
                     .seed(seedSpinner.getValue() == 0 ? null : seedSpinner.getValue())
                     .validationSplit(validationSplitSpinner.getValue() / 100.0)
                     .tileSize(tileSizeSpinner.getValue())
-                    .trainingPixelSizeMicrons(nativePixelSizeMicrons)
+                    .trainingPixelSizeMicrons(nativePixelSizeUm)
                     // overlapSpinner is a percentage (0-50); TrainingConfig.overlap
                     // is in output-resolution tile pixels (stride = tileSize - overlap).
                     // Convert here so "10%" means 10% of the tile, not 10 pixels.
@@ -5932,10 +5932,10 @@ public class TrainingDialog {
 
                     // Update native pixel size for spatial info labels
                     if (finalPixelSizes.size() == 1) {
-                        nativePixelSizeMicrons = finalPixelSizes.iterator().next();
+                        nativePixelSizeUm = finalPixelSizes.iterator().next();
                     } else {
                         // Mixed or missing pixel sizes -- can't show physical units
-                        nativePixelSizeMicrons = Double.NaN;
+                        nativePixelSizeUm = Double.NaN;
                     }
                     updateSpatialInfoLabels();
 
@@ -6466,11 +6466,11 @@ public class TrainingDialog {
 
             // Detail tile covers tileSize * downsample native pixels
             int detailCoveragePixels = (int) (tileSize * downsample);
-            boolean hasCalibration = !Double.isNaN(nativePixelSizeMicrons) && nativePixelSizeMicrons > 0;
+            boolean hasCalibration = !Double.isNaN(nativePixelSizeUm) && nativePixelSizeUm > 0;
 
             if (hasCalibration) {
-                double effectivePixelSize = nativePixelSizeMicrons * downsample;
-                double detailCoverageUm = detailCoveragePixels * nativePixelSizeMicrons;
+                double effectivePixelSize = nativePixelSizeUm * downsample;
+                double detailCoverageUm = detailCoveragePixels * nativePixelSizeUm;
                 resolutionInfoLabel.setText(String.format(
                         "Detail tile: %dpx x %dpx = %.0f x %.0fum (%.3f um/px effective)",
                         tileSize, tileSize, detailCoverageUm, detailCoverageUm, effectivePixelSize));
@@ -6492,7 +6492,7 @@ public class TrainingDialog {
             } else {
                 int contextCoveragePixels = detailCoveragePixels * contextScale;
                 if (hasCalibration) {
-                    double contextCoverageUm = contextCoveragePixels * nativePixelSizeMicrons;
+                    double contextCoverageUm = contextCoveragePixels * nativePixelSizeUm;
                     contextInfoLabel.setText(String.format(
                             "Context window: %.0f x %.0fum (%dx the detail tile area, " + "downsampled to %dpx x %dpx)",
                             contextCoverageUm, contextCoverageUm, contextScale * contextScale, tileSize, tileSize));

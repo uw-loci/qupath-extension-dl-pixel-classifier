@@ -821,10 +821,10 @@ public class MAEPretrainingDialog {
             if (bt != okType) return null;
             TissueDetectionUtility.TissueDetectionParams p = new TissueDetectionUtility.TissueDetectionParams();
             p.downsample = dsSpin.getValue();
-            p.sigmaMicrons = sigmaSpin.getValue();
+            p.sigmaUm = sigmaSpin.getValue();
             p.method = methodCombo.getValue();
             p.fixedThreshold = fixedSpin.getValue();
-            p.minAreaMicronsSq = minAreaSpin.getValue();
+            p.minAreaUm2 = minAreaSpin.getValue();
             p.replaceExisting = replaceCheck.isSelected();
             return p;
         });
