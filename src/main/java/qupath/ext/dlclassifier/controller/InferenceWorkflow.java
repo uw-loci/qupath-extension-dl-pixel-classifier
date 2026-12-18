@@ -245,7 +245,12 @@ public class InferenceWorkflow {
             try {
                 // Validate classifier-image compatibility
                 String compatError = validateCompatibility(classifier, imgData);
+                if (compatError == null) {
+                    compatError = OutputGenerator.missingPixelSizeRefusal(
+                            imgData.getServer().getPixelCalibration(), config);
+                }
                 if (compatError != null) {
+                    logger.error("Inference not run: {}", compatError);
                     return new InferenceResult(0, 0, 0, false, compatError);
                 }
 
@@ -447,7 +452,12 @@ public class InferenceWorkflow {
 
                 // Validate classifier-image compatibility
                 String compatError = validateCompatibility(metadata, imageData);
+                if (compatError == null) {
+                    compatError = OutputGenerator.missingPixelSizeRefusal(
+                            imageData.getServer().getPixelCalibration(), inferenceConfig);
+                }
                 if (compatError != null) {
+                    logger.error("Inference not run: {}", compatError);
                     progress.log("ERROR: " + compatError);
                     progress.complete(false, compatError);
                     return;

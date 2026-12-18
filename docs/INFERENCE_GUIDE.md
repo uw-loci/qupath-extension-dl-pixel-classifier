@@ -53,7 +53,7 @@ How MEASUREMENTS are counted:
 - Area = count x (image pixel size x downsample)^2. % = the class's share of all counted pixels.
 - Ignored classes (QuPath's convention: a name ending in `*`, such as `Ignore*`) get their own columns and count toward the %; they produce no objects in OBJECTS output.
 - Min/Max Object Size, Hole Filling and Boundary Smoothing do not apply, so these areas will not equal summed OBJECTS areas.
-- On an image with no pixel calibration the extension assumes 1 um per pixel, so the `um^2` columns are really square pixels. Set the pixel size first.
+- On an image with no pixel size the `um^2` columns are not written (the log says so); the % and total-pixel columns still are. Set the pixel size first to get areas.
 
 OBJECTS holds a class map of each annotation's whole bounding box in memory. An annotation whose map would need more than half of QuPath's free memory is refused; see [This annotation is too large for Objects output](TROUBLESHOOTING.md#this-annotation-is-too-large-for-objects-output).
 

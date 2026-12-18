@@ -449,7 +449,7 @@ So training loss is measured on a smaller, harder subset than validation loss, a
 - **Single image:** Go to **Image > Set image properties** and enter the pixel width/height in micrometers
 - **Entire project:** Run a script in the Script Editor to set pixel size across all project images
 
-Uncalibrated images default to 1.0 um/px for contour post-processing, so the shapes are correct even without calibration, but thresholds in micrometers (min object size, hole filling) are then approximate.
+Current versions never reach this state: on an image with no pixel size, an OBJECTS run that has a minimum or maximum object size, hole filling or boundary smoothing above 0 stops before it starts and names those settings. Set the pixel size, or set them to 0 to make objects without any size-based clean-up.
 
 ### Inference produces blank/uniform results
 

@@ -298,7 +298,7 @@ The inference dialog is opened from **Extensions > DL Pixel Classifier > Apply D
 | **Max Object Size (um2)** | 0 (no limit) | 0-10,000,000 | Discard objects above this area. |
 | **Add shape measurements (circularity, solidity)** | Off | On/Off | Attach circularity and solidity to each object, for filtering by shape. |
 
-Min/Max Object Size, Hole Filling and Boundary Smoothing apply to OBJECTS only. On an image with no pixel calibration, the um and um^2 values are applied as if 1 pixel = 1 um.
+Min/Max Object Size, Hole Filling and Boundary Smoothing apply to OBJECTS only. On an image with no pixel size they cannot be converted to pixels: an OBJECTS run with any of them above 0 stops before it starts, with a message naming the settings. Set the pixel size of the image, or set them to 0.
 
 ### Channel Mapping
 

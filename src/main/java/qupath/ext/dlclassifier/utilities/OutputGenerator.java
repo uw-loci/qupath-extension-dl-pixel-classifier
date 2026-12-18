@@ -24,6 +24,7 @@ import qupath.lib.analysis.images.ContourTracing;
 import qupath.lib.analysis.images.SimpleImage;
 import qupath.lib.analysis.images.SimpleImages;
 import qupath.lib.images.ImageData;
+import qupath.lib.images.servers.PixelCalibration;
 import qupath.lib.objects.PathObject;
 import qupath.lib.objects.PathObjects;
 import qupath.lib.objects.classes.PathClass;
@@ -66,10 +67,50 @@ public class OutputGenerator {
         this.imageData = imageData;
         this.metadata = metadata;
         this.config = config;
-        double ps = imageData.getServer().getPixelCalibration().getAveragedPixelSizeMicrons();
-        // Guard against uncalibrated images where pixel size is NaN.
-        // Use 1.0 as fallback so micron-based thresholds become pixel-based.
-        this.pixelSizeMicrons = Double.isNaN(ps) || ps <= 0 ? 1.0 : ps;
+        this.pixelSizeMicrons = pixelSizeOrNaN(imageData.getServer().getPixelCalibration());
+        if (Double.isNaN(pixelSizeMicrons)) {
+            logger.warn(
+                    "'{}' has no pixel size: areas in um^2 are not written, and object settings given in um"
+                            + " (minimum and maximum size, hole filling, smoothing) are not applied",
+                    imageData.getServer().getMetadata().getName());
+        }
+    }
+
+    /**
+     * @param calibration an image's pixel calibration
+     * @return its averaged pixel size in um, or NaN when it has none
+     */
+    private static double pixelSizeOrNaN(PixelCalibration calibration) {
+        if (calibration == null || !calibration.hasPixelSizeMicrons()) {
+            return Double.NaN;
+        }
+        double ps = calibration.getAveragedPixelSizeMicrons();
+        return ps > 0 ? ps : Double.NaN;
+    }
+
+    /**
+     * Why object output cannot be made for an image: it has no pixel size and the run has a setting
+     * given in um.
+     *
+     * @param calibration the image's pixel calibration
+     * @param config      the run's settings
+     * @return a message for the user, or null when the run can go ahead
+     */
+    public static String missingPixelSizeRefusal(PixelCalibration calibration, InferenceConfig config) {
+        if (config.getOutputType() != InferenceConfig.OutputType.OBJECTS
+                || !Double.isNaN(pixelSizeOrNaN(calibration))) {
+            return null;
+        }
+        List<String> inUse = new ArrayList<>();
+        if (config.getMinObjectSizeMicrons() > 0) inUse.add("Minimum object size");
+        if (config.getMaxObjectSizeMicrons() > 0) inUse.add("Maximum object size");
+        if (config.getHoleFillingMicrons() > 0) inUse.add("Hole filling");
+        if (config.getBoundarySmoothing() > 0) inUse.add("Boundary smoothing");
+        if (inUse.isEmpty()) {
+            return null;
+        }
+        return "This image has no pixel size, so these object settings given in um cannot be applied: "
+                + String.join(", ", inUse) + ". Set the pixel size of the image (Image tab), or set them to 0.";
     }
 
     /**
@@ -180,12 +221,15 @@ public class OutputGenerator {
         for (long c : counts) {
             total += c;
         }
+        boolean hasPixelSize = !Double.isNaN(pixelSizeMicrons);
         double pixelArea = (pixelSizeMicrons * downsample) * (pixelSizeMicrons * downsample);
         var ml = parent.getMeasurementList();
         for (int c = 0; c < numClasses; c++) {
             long n = c < counts.length ? counts[c] : 0;
             String className = names.getOrDefault(c, "Class " + c);
-            ml.put("DL: " + className + " area (um^2)", n * pixelArea);
+            if (hasPixelSize) {
+                ml.put("DL: " + className + " area (um^2)", n * pixelArea);
+            }
             ml.put("DL: " + className + " %", total > 0 ? 100.0 * n / total : 0);
         }
         ml.put("DL: Total pixels", total);
@@ -687,14 +731,15 @@ public class OutputGenerator {
 
         // Hole filling: remove interior rings smaller than threshold
         double holeFillingMicrons = config.getHoleFillingMicrons();
-        if (holeFillingMicrons > 0) {
+        boolean hasPixelSize = !Double.isNaN(pixelSizeMicrons);
+        if (hasPixelSize && holeFillingMicrons > 0) {
             double holeAreaPixels = holeFillingMicrons / (pixelSizeMicrons * pixelSizeMicrons);
             geometry = removeSmallHoles(geometry, holeAreaPixels);
         }
 
         // Boundary smoothing via topology-preserving simplification
         double smoothingMicrons = config.getBoundarySmoothing();
-        if (smoothingMicrons > 0) {
+        if (hasPixelSize && smoothingMicrons > 0) {
             double tolerancePixels = smoothingMicrons / pixelSizeMicrons;
             geometry = TopologyPreservingSimplifier.simplify(geometry, tolerancePixels);
         }
