@@ -17,11 +17,12 @@ import org.junit.jupiter.api.Test;
  *       are enabled. It repoints the worker's fd 0 / fd 1, so switching it on by
  *       default would change stdio for every user to fix a problem only worker
  *       processes have.</li>
- *   <li>{@code _DLC_HOST_PID} must carry THIS JVM's PID. The worker cannot
- *       derive it: its process tree is {@code java -> pixi -> python}, so
- *       {@code os.getppid()} returns pixi. A wrong value here is a watcher
- *       that kills a healthy worker, or one that never kills an orphan
- *       (GitHub issue #30).</li>
+ *   <li>The host watcher at the end of the script must carry THIS JVM's PID.
+ *       The worker cannot derive it: its process tree is
+ *       {@code java -> pixi -> python}, so {@code os.getppid()} returns pixi. A
+ *       wrong value here is a watcher that kills a healthy worker, or one that
+ *       never kills an orphan (GitHub issue #30). The watcher itself is the
+ *       shared {@link ApposeHostWatcher}, tested in {@code ApposeHostWatcherTest}.</li>
  * </ul>
  */
 class ApposeInitScriptTest {
@@ -68,23 +69,12 @@ class ApposeInitScriptTest {
     }
 
     @Test
-    void theHostPidIsSetBeforeTheInitBodyRuns() throws IOException {
+    void theWatcherComesAfterTheInitBody() throws IOException {
         String script = ApposeService.getInstance().buildInitScript(false);
 
-        // Read via globals() at import time, so assigning it later would leave
-        // the watcher silently falling back to getppid().
-        assertThat(script.indexOf("_DLC_HOST_PID = ")).isLessThan(script.indexOf("dlclassifier.appose"));
-    }
-
-    @Test
-    void thePythonSideReadsTheHostPidAndStillHasAFallback() throws IOException {
-        // Guards against the PID being plumbed while the Python that consumes
-        // it is edited away, and against the fallback being dropped (which
-        // would leave a hand-run script with no watcher at all).
-        String script = ApposeService.getInstance().buildInitScript(false);
-
-        assertThat(script).contains("globals().get(\"_DLC_HOST_PID\")");
-        assertThat(script).contains("host_pid = os.getppid()");
+        // The watcher starts once the init body has run, and must not push
+        // "import numpy" off the first line.
+        assertThat(script.lastIndexOf("\"HOST_PID\": ")).isGreaterThan(script.indexOf("dlclassifier.appose"));
     }
 
     @Test
@@ -97,16 +87,14 @@ class ApposeInitScriptTest {
 
         assertThat(script).contains("os.write(2, ");
         assertThat(script.indexOf("os.write(2, ")).isLessThan(script.indexOf("os._exit(1)"));
+        assertThat(script).contains("\"LABEL\": \"DLCLASSIFIER\"");
     }
 
-    /** The {@code _DLC_HOST_PID} the script assigns, if it assigns one. */
+    /** The host PID the watcher line is given, if the script has one. */
     private static java.util.OptionalLong hostPidIn(String script) {
-        return script.lines()
-                .map(String::strip)
-                .filter(line -> line.startsWith("_DLC_HOST_PID = "))
-                .mapToLong(line -> Long.parseLong(
-                        line.substring("_DLC_HOST_PID = ".length()).strip()))
-                .findFirst();
+        java.util.regex.Matcher m =
+                java.util.regex.Pattern.compile("\\{\"HOST_PID\": (\\d+),").matcher(script);
+        return m.find() ? java.util.OptionalLong.of(Long.parseLong(m.group(1))) : java.util.OptionalLong.empty();
     }
 
     /** True when a line of the script actually assigns the flag. */
